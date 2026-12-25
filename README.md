@@ -39,12 +39,13 @@ files in 2 MB, and can lose recent writes if power is cut. If a write
 fails halfway, some of the 512-byte sectors it was replacing are new and the
 rest are still old. A disk that reports an error but stores the data anyway can
 make two files share sectors. `poweroff` and `reboot` do not report a failed
-final flush; run `sync` first to see one.
+final flush; run `sync` first to see one. `cp` deletes its target when it fails
+halfway, even if that file existed before.
 
 ## Try it
 
-You need `i686-elf-gcc` 13.2.0, NASM, GNU Make, Python 3, and
-`qemu-system-i386`. `.oss-scanner/Dockerfile` installs or builds all of them.
+You need Linux with GNU coreutils and util-linux, `i686-elf-gcc` 13.2.0, NASM,
+GNU Make, Python 3, and `qemu-system-i386`. `.oss-scanner/Dockerfile` installs or builds all of them.
 
 ```bash
 export TOOLCHAIN_PATH=/path/to/cross/bin:/path/to/qemu/bin
@@ -64,8 +65,9 @@ for a second disk.
 `DISK` must end in `.img`, be a regular file or not exist yet, and lie in an
 existing directory outside `build/`, because `make clean` deletes everything in
 there. Links are followed first, so a link into `build/` is refused too. A disk
-that a running guest is using is refused, and `reset-disk` deletes only disks
-that `make run` made. The rest of the name is taken literally, `$` included.
+that is read-only or that a running guest is using is refused, and `reset-disk`
+deletes only files that look like a disk made by `make run`. The name is taken
+literally, `$` included, but make drops spaces in front of it.
 
 The tests require QEMU 4.2.1 and check its firmware files:
 

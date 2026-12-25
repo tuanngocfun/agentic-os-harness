@@ -2,7 +2,7 @@ profile_version: "2026-06-21"
 profile_name: "mimo-v2.5pro-os-harness-profile"
 project_phase: "boot_to_shell_proven_stage2_preemptive_memory_ramdisk_vfs_simplefs_file_syscalls_elf_loader_process_lifecycle_per_process_fds_marker_trust_exec_args_red_blue_qemu_evidence_cow_demand_guard_vm"
 source_of_truth: true
-status_last_verified: "2026-06-21"
+status_last_verified: "2026-12-25"
 userland_last_verified: "2026-12-25"
 
 scope_limits:
@@ -125,6 +125,7 @@ claim_status:
   userland: "claimable_with_userland_end_to_end_test"
   console: "claimable_with_userland_end_to_end_test"
   persistent_storage: "claimable_across_clean_reboot_with_userland_end_to_end_test"
+  guest_disk: "claimable_with_guest_disk_test"
   stack_growth: "claimable_up_to_64_kib_with_userland_end_to_end_test"
   networking: "not_started"
 
@@ -213,6 +214,11 @@ routes:
       - "kernel/power.c"
       - "scripts/userland_test.sh"
       - "scripts/userland_driver.py"
+      - "scripts/guest_disk.sh"
+      - "scripts/guest_disk_test.sh"
+      - "scripts/simplefs_host.c"
+      - "scripts/simplefs_test.py"
+      - "scripts/simplefs_test.sh"
     required_gates:
       - "make test"
       - "make test-userland"
@@ -254,6 +260,7 @@ routes:
       - "make test"
       - "targeted_runtime_test_for_claimed_subsystem"
       - "make test-vm"
+      - "make test-userland"
       - "panic_or_fault_evidence_for_negative_paths"
   adversarial_red_team:
     allowed_paths:

@@ -103,7 +103,7 @@ CONF
 done
 DRIVE="blkdebug:$work/read-error.conf:$OS_IMG" run_scenario read-error
 
-# Damage the filesystem in different ways: the superblock, two files sharing
+# RT-FS-003: damage the filesystem in different ways: the superblock, two files sharing
 # their sectors, and two files with one name. The kernel must fall back without
 # touching the disk.
 patch_image() {

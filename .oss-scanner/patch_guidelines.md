@@ -14,8 +14,11 @@ functions, fix them in the same patch. No unrelated refactoring.
 ## Tests
 
 - Add a check that fails without the fix: `user/usertests.c` for system calls,
-  `user/crash.c` for CPU faults, `scripts/simplefs_test.py` for disk images.
-- `make test test-userland test-simplefs` must pass.
+  `user/crash.c` for CPU faults, `scripts/userland_driver.py` for the shell and
+  programs, `scripts/simplefs_host.c` for failed disk writes,
+  `scripts/simplefs_test.py` for disk images, `scripts/guest_disk_test.sh` for
+  the disk that `make run` uses.
+- `make test test-userland test-simplefs test-guest-disk` must pass.
 - Never let ring-3 output reach COM1.
 
 ## Branch and commit message

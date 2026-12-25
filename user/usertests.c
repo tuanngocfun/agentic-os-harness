@@ -458,6 +458,7 @@ static void test_bad_pointers(void) {
     check("test marker call is absent",
           is_error(syscall3(SYS_TEST_MARKER, 1, 0, 0), SYSCALL_ENOSYS));
     check("bad reboot command", is_error(reboot(77), SYSCALL_EINVAL));
+    /* RT-USER-003 */
     check("key poll does not hang",
           is_error(syscall3(SYS_GETCHAR, 0, 0, 0), SYSCALL_EAGAIN));
 }

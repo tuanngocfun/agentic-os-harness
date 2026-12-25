@@ -211,12 +211,12 @@ def scenario_main(machine):
            "\n".join(line for line in text.splitlines()
                      if not line.startswith("ok ")))
 
-    for mode, signal in CRASHES:
+    for mode, signal_number in CRASHES:  # RT-USER-001
         text = machine.run(f"crash {mode}")
         expect(f"crash {mode} stays in one process",
-               f"(signal {signal})" in text, text)
+               f"(signal {signal_number})" in text, text)
 
-    # The keyboard interrupt must not trust the segment registers of the
+    # RT-USER-002: the keyboard interrupt must not trust the segment registers of the
     # program it interrupts, so type while such a program is running.
     machine.send(b"crash segments\r")
     machine.press("a", "b", "backspace", "backspace")
