@@ -226,6 +226,25 @@ static void test_descriptor_limits(void) {
     check("remove the kept file", unlink("/ut.keep") == 0);
 }
 
+/* A job in the background must not take what is typed at the shell. */
+static void test_background_input(void) {
+    uint32_t status = 1;
+    int child = fork();
+
+    if (child == 0) {
+        char byte;
+
+        (void)setpgid(0, 0);
+        exit((is_error(read(STDIN, &byte, 1), SYSCALL_EIO) ? 0 : 1) +
+             (is_error(syscall3(SYS_GETCHAR, 0, 0, 0), SYSCALL_EIO) ? 0 : 2));
+    }
+    (void)waitpid(child, &status, 0);
+    check("background read is refused",
+          WIFEXITED(status) && (WEXITSTATUS(status) & 1) == 0);
+    check("background key poll is refused",
+          WIFEXITED(status) && (WEXITSTATUS(status) & 2) == 0);
+}
+
 /* More data than a pipe holds, so both ends must block and wake each other. */
 static void test_pipe_stream(void) {
     static unsigned char block[1000];
@@ -465,6 +484,7 @@ int main(void) {
     test_disk_full();
     test_descriptors();
     test_descriptor_limits();
+    test_background_input();
     test_pipe_stream();
     test_pipe_readers();
     test_processes();

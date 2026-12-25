@@ -484,14 +484,19 @@ static uint32_t syscall_block(struct process *current,
     return SYSCALL_SUCCESS;
 }
 
+/* A background job must not steal what is typed at the shell. */
+static int may_read_console(const struct process *current) {
+    uint32_t foreground = console_get_foreground();
+
+    return foreground == 0 || (current && current->pgid == foreground);
+}
+
 static uint32_t syscall_console_read(struct process *current,
                                      uint32_t buffer_ptr, uint32_t count,
                                      struct syscall_dispatch_control *control) {
-    uint32_t foreground = console_get_foreground();
     int result;
 
-    /* A background job must not steal what is typed at the shell. */
-    if (foreground != 0 && current->pgid != foreground) {
+    if (!may_read_console(current)) {
         return SYSCALL_EIO;
     }
     result = console_read((void *)buffer_ptr, count);
@@ -880,6 +885,9 @@ static uint32_t syscall_handle(uint32_t syscall_num,
         case SYS_GETCHAR:
             if (!is_ring3(caller_cs)) {
                 return SYSCALL_EPERM;
+            }
+            if (!may_read_console(process_get_current())) {
+                return SYSCALL_EIO;
             }
             /*
              * Never wait here: system calls run with interrupts off, so the
