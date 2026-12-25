@@ -127,6 +127,8 @@ int process_allow_test_marker(struct process *proc, uint32_t marker);
 int process_consume_test_marker(struct process *proc, uint32_t marker);
 void process_clear_test_markers(struct process *proc);
 void process_fd_table_init(struct process *proc);
+/* Lowest unused descriptor, or VFS_EMFILE. */
+int process_fd_find_free(const struct process *proc);
 int process_fd_install(struct process *proc, int handle, uint32_t flags);
 int process_fd_install_typed(struct process *proc, enum process_fd_kind kind,
                              int handle, uint32_t flags);

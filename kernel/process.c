@@ -72,21 +72,30 @@ void process_fd_table_init(struct process *proc) {
     }
 }
 
-int process_fd_install_typed(struct process *proc, enum process_fd_kind kind,
-                             int handle, uint32_t flags) {
-    if (!proc || kind == PROCESS_FD_NONE || handle < 0 ||
-        (flags & ~PROCESS_FD_CLOEXEC) != 0) {
-        return VFS_EINVAL;
-    }
+int process_fd_find_free(const struct process *proc) {
     for (int fd = 0; fd < PROCESS_MAX_FDS; fd++) {
         if (proc->fds[fd].kind == PROCESS_FD_NONE) {
-            proc->fds[fd].kind = kind;
-            proc->fds[fd].handle = handle;
-            proc->fds[fd].flags = flags;
             return fd;
         }
     }
     return VFS_EMFILE;
+}
+
+int process_fd_install_typed(struct process *proc, enum process_fd_kind kind,
+                             int handle, uint32_t flags) {
+    int fd;
+
+    if (!proc || kind == PROCESS_FD_NONE || handle < 0 ||
+        (flags & ~PROCESS_FD_CLOEXEC) != 0) {
+        return VFS_EINVAL;
+    }
+    fd = process_fd_find_free(proc);
+    if (fd >= 0) {
+        proc->fds[fd].kind = kind;
+        proc->fds[fd].handle = handle;
+        proc->fds[fd].flags = flags;
+    }
+    return fd;
 }
 
 int process_fd_install(struct process *proc, int handle, uint32_t flags) {

@@ -442,6 +442,11 @@ static uint32_t syscall_open(uint32_t path_ptr, uint32_t flags, uint32_t caller_
         return SYSCALL_EFAULT;
     }
 
+    /* vfs_open() may create or empty the file, so nothing may fail after it. */
+    status = process_fd_find_free(current);
+    if (status < 0) {
+        return syscall_from_vfs_status(status);
+    }
     status = vfs_open(path, vfs_flags);
     if (status < 0) {
         return syscall_from_vfs_status(status);

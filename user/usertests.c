@@ -129,6 +129,103 @@ static void test_descriptors(void) {
     (void)close(fds[1]);
 }
 
+static int holds_text(const char *path, const char *text) {
+    char data[64];
+    int fd = open(path, O_RDONLY);
+    int count = read(fd, data, sizeof(data));
+
+    (void)close(fd);
+    return count == (int)strlen(text) &&
+           memcmp(data, text, (size_t)count) == 0;
+}
+
+static int is_missing(const char *path) {
+    struct syscall_file_stat info;
+
+    return is_error(stat(path, &info), SYSCALL_ENOENT);
+}
+
+static void make_kept_file(void) {
+    int fd = open("/ut.keep", O_WRONLY | O_CREAT | O_TRUNC);
+
+    (void)write(fd, "precious", 8);
+    (void)close(fd);
+    (void)unlink("/ut.new");
+}
+
+/* A refused open must not have emptied or created the file already. */
+static int refuses_to_open(void) {
+    return is_error(open("/ut.keep", O_WRONLY | O_TRUNC), SYSCALL_EMFILE) &&
+           is_error(open("/ut.new", O_WRONLY | O_CREAT), SYSCALL_EMFILE);
+}
+
+static void test_descriptor_limits(void) {
+    uint32_t status = 1;
+    int opened[16];
+    int fds[2];
+    int count = 0;
+    int child;
+    int ok = 1;
+    int fd;
+
+    make_kept_file();
+
+    /* Copies share one open file, so only this process runs out. */
+    fd = open("/readme.txt", O_RDONLY);
+    for (int i = 0; i < 16; i++) {
+        if (is_error(lseek(i, 0, SYS_SEEK_CUR), SYSCALL_EBADF)) {
+            ok &= dup2(fd, i) == i;
+            opened[count++] = i;
+        }
+    }
+    check("fill the descriptor table", ok && count > 0);
+    check("open without a free descriptor", refuses_to_open());
+    check("pipe without a free descriptor",
+          is_error(pipe(fds), SYSCALL_EMFILE));
+    count--;
+    (void)close(opened[count]);
+    ok = 1;
+    for (int i = 0; i < 20; i++) {
+        ok &= is_error(pipe(fds), SYSCALL_EMFILE);
+    }
+    check("pipe with one free descriptor", ok);
+    while (count > 0) {
+        (void)close(opened[--count]);
+    }
+    (void)close(fd);
+    check("refused open kept the file", holds_text("/ut.keep", "precious"));
+    check("refused open made no file", is_missing("/ut.new"));
+    ok = pipe(fds) == 0;
+    check("refused pipes were released", ok);
+    (void)close(fds[0]);
+    (void)close(fds[1]);
+
+    /* Now fill the table all processes share. The child has room of its own. */
+    make_kept_file();
+    while (count < 12 && (fd = open("/readme.txt", O_RDONLY)) >= 0) {
+        opened[count++] = fd;
+    }
+    child = fork();
+    if (child == 0) {
+        for (int i = 0; i < count; i++) {
+            (void)close(opened[i]);
+        }
+        while ((fd = open("/readme.txt", O_RDONLY)) >= 0) {
+        }
+        exit(is_error(fd, SYSCALL_EMFILE) && dup2(STDIN, 15) == 15 &&
+             close(15) == 0 && refuses_to_open() ? 0 : 1);
+    }
+    check("open with the shared table full",
+          waitpid(child, &status, 0) == child && status == 0);
+    while (count > 0) {
+        (void)close(opened[--count]);
+    }
+    check("shared table kept the file", holds_text("/ut.keep", "precious"));
+    check("shared table made no file", is_missing("/ut.new"));
+    (void)unlink("/ut.new");
+    check("remove the kept file", unlink("/ut.keep") == 0);
+}
+
 /* More data than a pipe holds, so both ends must block and wake each other. */
 static void test_pipe_stream(void) {
     static unsigned char block[1000];
@@ -367,6 +464,7 @@ int main(void) {
     test_growth();
     test_disk_full();
     test_descriptors();
+    test_descriptor_limits();
     test_pipe_stream();
     test_pipe_readers();
     test_processes();
