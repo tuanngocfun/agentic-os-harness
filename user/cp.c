@@ -1,5 +1,16 @@
 #include "ulib.h"
 
+/* What was copied so far must not pass for the whole file. */
+static int give_up(const char *name, int error, int out, const char *target) {
+    report("cp", name, error);
+    (void)close(out);
+    error = unlink(target);
+    if (error < 0) {
+        report("cp", target, error);
+    }
+    return 1;
+}
+
 int main(int argc, char **argv) {
     static char buffer[4096];
     char source[64];
@@ -35,13 +46,11 @@ int main(int argc, char **argv) {
     while ((count = read(in, buffer, sizeof(buffer))) > 0) {
         int error = write_all(out, buffer, (uint32_t)count);
         if (error < 0) {
-            report("cp", argv[2], error);
-            return 1;
+            return give_up(argv[2], error, out, target);
         }
     }
     if (count < 0) {
-        report("cp", argv[1], count);
-        return 1;
+        return give_up(argv[1], count, out, target);
     }
     return 0;
 }

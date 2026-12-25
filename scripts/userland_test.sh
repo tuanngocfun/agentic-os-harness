@@ -78,6 +78,31 @@ DRIVE="blkdebug:$work/write-error.conf:$OS_IMG" run_scenario write-error
 python3 tools/simplefs.py check "$OS_IMG" --lba "$FS_PARTITION_LBA" ||
   fail "filesystem is inconsistent after failed writes"
 
+# Make the first file after the programs and the last directory sector unreadable
+# once the guest has run sync.
+cp "$SOURCE_IMG" "$OS_IMG" || fail "cannot copy the image"
+readme="$(python3 tools/simplefs.py list "$SOURCE_IMG" \
+  --lba "$FS_PARTITION_LBA" | grep -n 'readme.txt' | cut -d: -f1)"
+cat > "$work/read-error.conf" <<CONF
+[set-state]
+event = "flush_to_os"
+state = "1"
+new_state = "2"
+CONF
+for sector in "$((FS_PARTITION_LBA + 4))" \
+  "$((FS_PARTITION_LBA + $(entry_field "$((readme - 1))" 36)))"; do
+  cat >> "$work/read-error.conf" <<CONF
+[inject-error]
+event = "read_aio"
+iotype = "read"
+errno = "5"
+state = "2"
+sector = "$sector"
+once = "off"
+CONF
+done
+DRIVE="blkdebug:$work/read-error.conf:$OS_IMG" run_scenario read-error
+
 # Damage the filesystem in different ways: the superblock, two files sharing
 # their sectors, and two files with one name. The kernel must fall back without
 # touching the disk.

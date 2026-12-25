@@ -193,6 +193,9 @@ def scenario_main(machine):
     check_terminal_handover(machine)
     check_shell_input(machine)
     check_failed_launches(machine)
+    check_failed_copy(machine)
+    expect("wc refuses files it would ignore",
+           "usage" in machine.run("wc kept.txt readme.txt"))
 
     text = machine.run("usertests", 90)
     expect("usertests", "usertests: all passed" in text and "FAIL" not in text,
@@ -369,6 +372,17 @@ def check_failed_launches(machine):
                  machine.run("echo x | cat"), "x\n")
 
 
+def check_failed_copy(machine):
+    machine.run("cat" + " usertests" * 14 + " > part.tmp")
+    machine.run("cat" + " part.tmp" * 10 + " > big.tmp")
+    before = free_values(machine)
+    text = machine.run("cp big.tmp copy.tmp", 60)
+    expect("cp reports a full disk", "no space left" in text, text)
+    expect("cp leaves no partial copy", "copy.tmp" not in machine.run("ls"))
+    expect_equal("cp gives the space back", free_values(machine), before)
+    machine.run("rm part.tmp big.tmp")
+
+
 def scenario_second_boot(machine):
     boot(machine)
     expect_equal("file survives a reboot", machine.run("cat kept.txt"),
@@ -392,6 +406,20 @@ def scenario_write_error(machine):
     expect("the failed file does not exist",
            "new.txt" not in machine.run("ls"))
     expect_equal("no space was lost", free_values(machine), before)
+    power_off(machine)
+
+
+def scenario_read_error(machine):
+    """From the first sync on, readme.txt and the last entries are unreadable."""
+    boot(machine)
+    machine.run("echo old > copy.txt")
+    machine.run("sync")
+    for command in ("ls", "cat readme.txt", "wc readme.txt",
+                    "hexdump readme.txt", "cp readme.txt copy.txt"):
+        text = machine.run(command)
+        expect(f"{command!r} reports the error", "input/output error" in text,
+               text)
+    expect("cp leaves no partial copy", "copy.txt" not in machine.run("ls"))
     power_off(machine)
 
 
@@ -431,6 +459,7 @@ SCENARIOS = {
     "second-boot": scenario_second_boot,
     "damaged": scenario_damaged,
     "write-error": scenario_write_error,
+    "read-error": scenario_read_error,
     "first-launch": scenario_first_launch,
     "next-launch": scenario_next_launch,
 }

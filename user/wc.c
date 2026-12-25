@@ -10,6 +10,10 @@ int main(int argc, char **argv) {
     int fd = STDIN;
     int count;
 
+    if (argc > 2) {
+        fprintf(STDERR, "usage: wc [FILE]\n");
+        return 1;
+    }
     if (argc > 1) {
         char path[64];
 
