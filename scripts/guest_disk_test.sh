@@ -214,7 +214,8 @@ if make reset-disk DISK="$work/photo.img" >/dev/null 2>&1 ||
   fail "make reset-disk deleted a file that is not a guest disk"
 fi
 ln -s "$disk" "$work/link.img"
-make reset-disk DISK="$work/link.img" >/dev/null || fail "make reset-disk failed"
+make reset-disk DISK="$work/link.img" >/dev/null ||
+  fail "make reset-disk failed"
 [ ! -e "$disk" ] || fail "make reset-disk kept the disk"
 if make reset-disk DISK="$work" >/dev/null 2>&1 || [ ! -d "$work" ]; then
   fail "make reset-disk accepted something that is not a disk"
