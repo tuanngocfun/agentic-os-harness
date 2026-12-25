@@ -212,6 +212,15 @@ static void wait_at_gate(int gate[2]) {
     (void)close(gate[0]);
 }
 
+static void close_gate(int gate[2]) {
+    if (gate[0] >= 0) {
+        (void)close(gate[0]);
+        (void)close(gate[1]);
+        gate[0] = -1;
+        gate[1] = -1;
+    }
+}
+
 static void run_pipeline(const struct pipeline *pipeline) {
     int pids[MAX_STAGES];
     int gate[2] = {-1, -1};
@@ -266,10 +275,6 @@ static void run_pipeline(const struct pipeline *pipeline) {
         }
         if (pid < 0) {
             report("sh", "fork", pid);
-            if (gate[0] >= 0) {
-                (void)close(gate[0]);
-                (void)close(gate[1]);
-            }
             break;
         }
         if (group == 0) {
@@ -278,20 +283,22 @@ static void run_pipeline(const struct pipeline *pipeline) {
         (void)setpgid(pid, group);
         if (gate[0] >= 0) {
             (void)tcsetpgrp(group);
-            (void)close(gate[0]);
-            (void)close(gate[1]);
-            gate[0] = -1;
+            close_gate(gate);
         }
         pids[started++] = pid;
     }
     if (previous_read >= 0) {
         (void)close(previous_read);
     }
+    close_gate(gate);
 
-    if (pipeline->background) {
-        if (started > 0) {
-            printf("[%d]\n", pids[started - 1]);
+    if (started < pipeline->count) {
+        /* Half a pipeline is useless and might never end by itself. */
+        for (int i = 0; i < started; i++) {
+            (void)kill(pids[i], SIGINT);
         }
+    } else if (pipeline->background) {
+        printf("[%d]\n", pids[started - 1]);
         return;
     }
     for (int i = 0; i < started; i++) {
@@ -319,7 +326,7 @@ static void print_help(void) {
            "  free uptime version            system\n"
            "  clear sync reboot poweroff exit\n"
            "Also: a | b   a < in   a > out   a >> out   a &   Ctrl-C   Ctrl-D\n"
-           "Tests: usertests, crash\n");
+           "Tests: usertests, crash, leaks\n");
 }
 
 /* Commands without a program file. Returns 0 if it is not one. */

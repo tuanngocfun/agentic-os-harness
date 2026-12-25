@@ -13,6 +13,10 @@ import sys
 import time
 
 PROMPT = b"\n> "
+# A new shell, up to its first prompt. Waiting for the two in turn would miss
+# the prompt whenever both arrive at once.
+BANNER = b"for commands.\r\n> "
+MAX_PROCESSES = 16
 
 
 class Failure(Exception):
@@ -187,6 +191,7 @@ def scenario_main(machine):
 
     check_shell_restart(machine)
     check_terminal_handover(machine)
+    check_failed_launches(machine)
 
     text = machine.run("usertests", 90)
     expect("usertests", "usertests: all passed" in text and "FAIL" not in text,
@@ -222,8 +227,7 @@ def scenario_main(machine):
 
 def restart_shell(machine, how, keys):
     machine.send(keys)
-    machine.read_until(b"Shell ready.", 10)
-    machine.read_until(PROMPT, 5)
+    machine.read_until(BANNER, 10)
     expect_equal(f"new shell works after {how}",
                  machine.run("echo still here | cat"), "still here\n")
 
@@ -268,6 +272,63 @@ def check_terminal_handover(machine):
         if time.monotonic() > end:
             raise Failure("background jobs did not finish")
         time.sleep(0.2)
+
+
+def processes(machine):
+    """Every process but the ps that lists them: (pid, name)."""
+    found = re.findall(r"^\s*(\d+) .* (\S+)$", machine.run("ps"), re.M)
+    return [(pid, name) for pid, name in found if name != "ps"]
+
+
+def end_sleepers(machine):
+    pids = [pid for pid, name in processes(machine) if name == "sleep"]
+    for i in range(0, len(pids), 10):
+        machine.run("kill " + " ".join(pids[i:i + 10]))
+    machine.run("echo reap")
+
+
+def check_failed_launches(machine):
+    """A job that cannot start must cost the shell nothing."""
+    clean = "3 descriptors, 6 pipes\n"
+    expect_equal("nothing leaked so far", machine.run("leaks"), clean)
+
+    # Hold 7 of the kernel's 8 pipes, so that only the gate pipe fits.
+    machine.run("sleep 60000 | sleep 60000 | sleep 60000 | sleep 60000 | "
+                "sleep 60000 | sleep 60000 &")
+    machine.run("sleep 60000 | sleep 60000 | sleep 60000 &")
+    for _ in range(10):
+        text = machine.run("echo x | cat")
+        if text != "sh: pipe: too many open files\n":
+            raise Failure(f"launch without pipes: {text!r}")
+        expect_equal("a launch without pipes leaks nothing",
+                     machine.run("leaks"), "3 descriptors, 1 pipes\n")
+    end_sleepers(machine)
+    expect_equal("all pipes are back", machine.run("leaks"), clean)
+    expect_equal("a later pipeline works", machine.run("echo x | cat | wc"),
+                 "1 1 2\n")
+
+    # Leave one free process slot: the second stage cannot start, and the
+    # first would sleep on.
+    for _ in range(MAX_PROCESSES - 1 - len(processes(machine))):
+        machine.run("sleep 60000 &")
+    before = processes(machine)
+    for command in ("sleep 60000 | cat", "cat | cat", "sleep 60000 | cat &"):
+        text = machine.run(command)
+        expect_equal(f"{command!r} ends when it cannot fork", text,
+                     "sh: fork: out of memory\n")
+        expect_equal("no stage is left behind", processes(machine), before)
+    machine.run("sleep 3 &")
+    for _ in range(10):
+        text = machine.run("echo x | cat")
+        if text != "sh: fork: out of memory\n":
+            raise Failure(f"launch without a process slot: {text!r}")
+    time.sleep(3.5)
+    machine.run("")
+    expect_equal("a launch without a process slot leaks nothing",
+                 machine.run("leaks"), clean)
+    end_sleepers(machine)
+    expect_equal("a reader gets the terminal afterwards",
+                 machine.run("echo x | cat"), "x\n")
 
 
 def scenario_second_boot(machine):
