@@ -16,7 +16,7 @@ prove what they check on one emulated machine, not that no bugs are left.
 | Programs: `ls cat echo wc rm cp hexdump ps kill sleep free uptime` | `make test-userland` |
 | Files on disk that survive a clean reboot; a damaged disk is left untouched | `make test-userland` |
 | Your disk survives `make run`, rebuilds, and `make clean` | `make test-guest-disk` |
-| A failed disk write is reported and damages no other file | `make test-simplefs`, `test-userland` |
+| A disk write that fails without storing anything is reported and damages no other file | `make test-simplefs`, `test-userland` |
 | A crashing program is killed and the system carries on | `make test-userland` |
 | Stack that grows on demand, up to 64 KiB | `make test-userland` |
 | System calls, with bad numbers and pointers refused | `make test-syscall`, `test-syscall-negative`, `test-syscall-file` |
@@ -37,7 +37,9 @@ Networking, graphics, more than one CPU, swap, users and file permissions, full
 POSIX signals, and `select`/`poll`. The filesystem is flat, holds at most 32
 files in 2 MB, and can lose recent writes if power is cut. If a write
 fails halfway, some of the 512-byte sectors it was replacing are new and the
-rest are still old.
+rest are still old. A disk that reports an error but stores the data anyway can
+make two files share sectors. `poweroff` and `reboot` do not report a failed
+final flush; run `sync` first to see one.
 
 ## Try it
 

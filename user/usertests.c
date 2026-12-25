@@ -180,8 +180,11 @@ static void test_descriptor_limits(void) {
     }
     check("fill the descriptor table", ok && count > 0);
     check("open without a free descriptor", refuses_to_open());
-    check("pipe without a free descriptor",
-          is_error(pipe(fds), SYSCALL_EMFILE));
+    ok = 1;
+    for (int i = 0; i < 20; i++) {
+        ok &= is_error(pipe(fds), SYSCALL_EMFILE);
+    }
+    check("pipe without a free descriptor", ok);
     count--;
     (void)close(opened[count]);
     ok = 1;
@@ -189,6 +192,9 @@ static void test_descriptor_limits(void) {
         ok &= is_error(pipe(fds), SYSCALL_EMFILE);
     }
     check("pipe with one free descriptor", ok);
+    ok = open("/readme.txt", O_RDONLY) == opened[count];
+    check("refused pipe kept no descriptor", ok);
+    (void)close(opened[count]);
     while (count > 0) {
         (void)close(opened[--count]);
     }
