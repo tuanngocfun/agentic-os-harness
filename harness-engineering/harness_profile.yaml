@@ -168,6 +168,8 @@ deep_gates:
   - "vfs_simplefs_runtime_test"
   - "shell_command_io_stable_test"
   - "make test-userland"
+  - "make test-simplefs"
+  - "make test-guest-disk"
 
 adversarial_gates:
   - "make test-red-team"
@@ -181,6 +183,7 @@ routes:
   harness_only:
     allowed_paths:
       - "README.md"
+      - "AGENTS.md"
       - "harness-engineering/"
       - "scripts/*test*.sh"
     required_gates:
@@ -202,6 +205,7 @@ routes:
     allowed_paths:
       - "user/"
       - "tools/simplefs.py"
+      - "kernel/simplefs.c"
       - "kernel/userland.c"
       - "kernel/console.c"
       - "kernel/ata.c"
@@ -212,6 +216,8 @@ routes:
     required_gates:
       - "make test"
       - "make test-userland"
+      - "make test-simplefs"
+      - "make test-guest-disk"
       - "make test-static-analysis"
   shell_runtime:
     allowed_paths:

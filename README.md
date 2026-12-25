@@ -5,7 +5,9 @@ in QEMU into a user-mode shell. It is not production software.
 
 ## Features done
 
-Each feature has a test that boots the system in QEMU and checks it.
+Each feature has a test. All of them boot the system in QEMU, except
+`test-simplefs`, which runs the kernel's filesystem code on the host. The tests
+prove what they check on one emulated machine, not that no bugs are left.
 
 | Feature | Test |
 |---|---|
@@ -13,6 +15,8 @@ Each feature has a test that boots the system in QEMU and checks it.
 | User-mode system: `/init`, a shell with pipes, redirection, background jobs, and Ctrl-C | `make test-userland` |
 | Programs: `ls cat echo wc rm cp hexdump ps kill sleep free uptime` | `make test-userland` |
 | Files on disk that survive a clean reboot; a damaged disk is left untouched | `make test-userland` |
+| Your disk survives `make run`, rebuilds, and `make clean` | `make test-guest-disk` |
+| A failed disk write is reported and damages no other file | `make test-simplefs`, `test-userland` |
 | A crashing program is killed and the system carries on | `make test-userland` |
 | Stack that grows on demand, up to 64 KiB | `make test-userland` |
 | System calls, with bad numbers and pointers refused | `make test-syscall`, `test-syscall-negative`, `test-syscall-file` |
@@ -31,7 +35,8 @@ Each feature has a test that boots the system in QEMU and checks it.
 
 Networking, graphics, more than one CPU, swap, users and file permissions, full
 POSIX signals, and `select`/`poll`. The filesystem is flat, holds at most 32
-files in 2 MB, and can lose recent writes if power is cut.
+files in 2 MB, and can lose recent writes if power is cut. A write that fails
+halfway can leave the part of the file it was replacing half old and half new.
 
 ## Try it
 
@@ -45,8 +50,13 @@ make run-serial    # shell in this terminal; the kernel log is build/kernel.log
 make run           # shell in a QEMU window
 ```
 
-Type `help` for the commands and `poweroff` to leave. `make all` creates a new
-disk whenever something changed, so files you made in the guest are lost then.
+Type `help` for the commands and `poweroff` to leave.
+
+Your files live in `disk.img`, which the first launch creates. Later launches
+update the boot code and kernel on it and leave its programs and files alone, so
+after changing something in `user/` you need `make reset-disk`. That deletes the
+disk **with all your files**; nothing else does. Use `DISK=other.img` for a
+second disk.
 
 The tests require QEMU 4.2.1 and check its firmware files:
 
@@ -57,6 +67,8 @@ make test-deep              # every feature on its own
 make test-static-analysis   # compiler warnings and cppcheck
 make test-meta-loop         # known attacks, and claims match the tests
 ```
+
+Every push runs all of these on GitHub, without a network.
 
 ## Layout
 

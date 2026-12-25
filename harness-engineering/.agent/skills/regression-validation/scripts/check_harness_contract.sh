@@ -31,6 +31,9 @@ require_grep() {
 }
 
 require_file "../README.md"
+require_file "../AGENTS.md"
+require_file "../scripts/simplefs_test.sh"
+require_file "../scripts/guest_disk_test.sh"
 require_file "harness_profile.yaml"
 require_file ".agent/skills/compile-and-run/scripts/boot_test.sh"
 require_file ".agent/skills/regression-validation/scripts/check_harness_contract.sh"
@@ -78,7 +81,13 @@ require_grep 'qemu exited before timeout' ".agent/skills/compile-and-run/scripts
 require_grep 'KERNEL_DEFINES_STAMP' "$REPO_ROOT/Makefile"
 require_grep 'kernel_defines[.]stamp' "$REPO_ROOT/Makefile"
 require_grep 'FORCE' "$REPO_ROOT/Makefile"
-require_grep 'test-deep:.*test-userland' "$REPO_ROOT/Makefile"
+require_grep 'test-deep:.*test-userland.*test-simplefs.*test-guest-disk' "$REPO_ROOT/Makefile"
+require_grep 'make test .*test-deep' "$REPO_ROOT/.github/workflows/test.yml"
+if grep -Eq '[|][|]' "$REPO_ROOT/.oss-scanner/Dockerfile"; then
+  fail "the image build hides a failing step"
+else
+  pass "the image build stops at a failing step"
+fi
 require_grep 'userland:[[:space:]]*"claimable_with_userland_end_to_end_test"' "harness_profile.yaml"
 require_grep 'persistent_storage:[[:space:]]*"claimable_across_clean_reboot_with_userland_end_to_end_test"' "harness_profile.yaml"
 for finding in RT-USER-001 RT-USER-002 RT-USER-003 RT-FS-003; do

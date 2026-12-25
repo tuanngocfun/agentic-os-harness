@@ -53,5 +53,6 @@ ENV PATH=/opt/cross/bin:/opt/qemu/bin:$PATH
 # scanner contract: the checkout lives inside the image, at /src
 COPY . /src
 WORKDIR /src
+# Building does not test: .github/workflows/test.yml runs every test in this
+# image without a network and fails when one does.
 RUN make all
-RUN make test test-userland || echo "WARNING: tests reported failures"
