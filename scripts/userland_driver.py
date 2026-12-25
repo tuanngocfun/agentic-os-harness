@@ -13,8 +13,7 @@ import sys
 import time
 
 PROMPT = b"\n> "
-# A new shell, up to its first prompt. Waiting for the two in turn would miss
-# the prompt whenever both arrive at once.
+# A new shell, up to its first prompt.
 BANNER = b"for commands.\r\n> "
 MAX_PROCESSES = 16
 
@@ -30,9 +29,11 @@ class Machine:
             command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0)
         self.monitor_path = monitor_path
         self.monitor = None
+        self.unread = b""
 
     def read_until(self, wanted, timeout):
-        data = b""
+        """Return the output up to `wanted`; the rest stays for the next call."""
+        data = self.unread
         end = time.monotonic() + timeout
         while wanted not in data:
             left = end - time.monotonic()
@@ -45,6 +46,9 @@ class Machine:
                     raise Failure("QEMU closed the console early: "
                                   f"{data[-600:].decode(errors='replace')!r}")
                 data += chunk
+        end_of_match = data.index(wanted) + len(wanted)
+        self.unread = data[end_of_match:]
+        data = data[:end_of_match]
         return data.decode(errors="replace").replace("\r", "")
 
     def send(self, data):
@@ -122,7 +126,7 @@ def free_values(machine):
 
 
 def boot(machine):
-    text = machine.read_until(b"> ", 20)
+    text = machine.read_until(BANNER, 20)
     expect("user shell starts", "Shell ready." in text, text)
 
 
