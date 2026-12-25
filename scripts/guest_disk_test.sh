@@ -33,7 +33,12 @@ launch() {
     "$QEMU_RUNTIME_QEMU_PATH" "$disk" "$SERIAL_LOG" unused 2>"$QEMU_LOG"
   status=$?
   cat "$QEMU_LOG" >&2
-  qemu_runtime_verify "$status" interactive || fail "$scenario failed"
+  # The machine booted $disk, not the template that the preflight checked.
+  OS_IMG="$disk" qemu_runtime_verify "$status" interactive ||
+    fail "$scenario failed"
+  tail -n 1 "$QEMU_RUNTIME_EVIDENCE_LOG" | grep -Fq \
+    "\"os_image\":\"$disk\",\"os_image_sha256\":\"$(sha256sum < "$disk" |
+      cut -d ' ' -f 1)\"" || fail "the evidence is not about $disk"
 }
 
 files_hash() {
