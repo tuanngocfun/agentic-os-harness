@@ -18,6 +18,12 @@ USER_DIR = user
 # The disk `make run` boots. It lives outside build/ so that neither a build, a
 # test, nor `make clean` can touch it; scripts/guest_disk.sh enforces that.
 DISK ?= disk.img
+# Take DISK literally: were make or the shell to expand part of a name, a command
+# would act on another disk. QEMU needs commas doubled, and a full path so that a
+# colon does not look like a protocol.
+override DISK := $(value DISK)
+export DISK
+QEMU_DISK = $$(realpath -- "$$DISK" | sed 's/,/,,/g')
 KERNEL_LOG ?= $(BUILD_DIR)/kernel.log
 
 KERNEL_DEFINES ?=
@@ -89,6 +95,9 @@ KERNEL_DEFINES_STAMP = $(BUILD_DIR)/kernel_defines.stamp
 OS_IMG = $(BUILD_DIR)/os.img
 
 all: guard-paths $(OS_IMG)
+
+# A half-written file would look up to date to the next make.
+.DELETE_ON_ERROR:
 
 guard-paths:
 	@test "$(BUILD_DIR)" = "build" || { echo "ERROR: BUILD_DIR must be build"; exit 1; }
@@ -284,24 +293,29 @@ $(KERNEL_ELF): $(KERNEL_OBJECTS) linker.ld
 $(KERNEL_BIN): $(KERNEL_ELF)
 	$(OBJCOPY) -O binary $< $@
 
+# Renamed into place, so that no launch copies a half-built image and a hard link
+# to the old one keeps its contents.
 $(OS_IMG): $(BOOT_BIN) $(STAGE2_BIN) $(KERNEL_BIN) $(FS_IMG) | guard-paths
-	dd if=/dev/zero of="$(OS_IMG)" bs=512 count=$(IMAGE_SECTORS) 2>/dev/null
-	dd if="$(BOOT_BIN)" of="$(OS_IMG)" bs=512 count=1 conv=notrunc 2>/dev/null
-	dd if="$(STAGE2_BIN)" of="$(OS_IMG)" bs=512 seek=1 conv=notrunc 2>/dev/null
-	dd if="$(KERNEL_BIN)" of="$(OS_IMG)" bs=512 seek=$(KERNEL_LBA_START) conv=notrunc 2>/dev/null
-	dd if="$(FS_IMG)" of="$(OS_IMG)" bs=512 seek=$(FS_PARTITION_LBA) conv=notrunc 2>/dev/null
+	@set -e; tmp="$@.$$$$.tmp"; trap 'rm -f "$$tmp"' EXIT; \
+	dd if=/dev/zero of="$$tmp" bs=512 count=$(IMAGE_SECTORS) status=none; \
+	dd if="$(BOOT_BIN)" of="$$tmp" bs=512 count=1 conv=notrunc status=none; \
+	dd if="$(STAGE2_BIN)" of="$$tmp" bs=512 seek=1 conv=notrunc status=none; \
+	dd if="$(KERNEL_BIN)" of="$$tmp" bs=512 seek=$(KERNEL_LBA_START) conv=notrunc status=none; \
+	dd if="$(FS_IMG)" of="$$tmp" bs=512 seek=$(FS_PARTITION_LBA) conv=notrunc status=none; \
+	mv "$$tmp" "$@"; \
+	echo "Built $@"
 
 guest-disk: $(OS_IMG)
-	@bash scripts/guest_disk.sh prepare "$(OS_IMG)" "$(DISK)" "$(FS_PARTITION_LBA)"
+	@bash scripts/guest_disk.sh prepare "$(OS_IMG)" "$$DISK" "$(FS_PARTITION_LBA)"
 
 reset-disk: guard-paths
-	@bash scripts/guest_disk.sh reset "$(BUILD_DIR)" "$(DISK)"
+	@bash scripts/guest_disk.sh reset "$(BUILD_DIR)" "$$DISK"
 
 run: guest-disk
-	$(QEMU) -drive file="$(DISK)",format=raw -m 512M -no-reboot
+	$(QEMU) -drive file="$(QEMU_DISK)",format=raw -m 512M -no-reboot
 
 run-serial: guest-disk
-	$(QEMU) -drive file="$(DISK)",format=raw -m 512M -serial file:"$(KERNEL_LOG)" -serial mon:stdio -display none -no-reboot
+	$(QEMU) -drive file="$(QEMU_DISK)",format=raw -m 512M -serial file:"$(KERNEL_LOG)" -serial mon:stdio -display none -no-reboot
 
 test: test-boot test-shell
 

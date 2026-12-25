@@ -61,7 +61,9 @@ for a second disk.
 
 `DISK` must end in `.img`, be a regular file or not exist yet, and lie in an
 existing directory outside `build/`, because `make clean` deletes everything in
-there. Links are followed first, so a link into `build/` is refused too.
+there. Links are followed first, so a link into `build/` is refused too. A disk
+that a running guest is using is refused, and `reset-disk` deletes only disks
+that `make run` made. The rest of the name is taken literally, `$` included.
 
 The tests require QEMU 4.2.1 and check its firmware files:
 
