@@ -32,6 +32,9 @@ SECTIONS
 
     __kernel_end = .;
 
+    /* 0x80000 holds the E820 map and the boot stack grows down from 0x90000. */
+    ASSERT(__kernel_end <= 0x80000, "kernel image and BSS exceed low memory")
+
     /DISCARD/ :
     {
         *(.eh_frame*)

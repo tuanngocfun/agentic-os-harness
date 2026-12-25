@@ -14,6 +14,11 @@
 #include "string.h"
 #include "pipe.h"
 #include "uaccess.h"
+#include "console.h"
+#include "power.h"
+#include "userland.h"
+#include "ata.h"
+#include "blkdev.h"
 #include <stdint.h>
 
 
@@ -63,6 +68,8 @@ static uint32_t syscall_from_vfs_status(int status) {
             return SYSCALL_EBADF;
         case VFS_EEXIST:
             return SYSCALL_EEXIST;
+        case VFS_EBUSY:
+            return SYSCALL_EBUSY;
         default:
             return SYSCALL_EIO;
     }
@@ -213,6 +220,129 @@ static int exec_build_user_stack(uint32_t new_cr3,
     return 1;
 }
 
+struct exec_image {
+    uint32_t cr3;
+    uint32_t entry;
+    uint32_t stack_pointer;
+};
+
+/*
+ * Build a complete, separate address space for `path`. The caller's process is
+ * untouched, so any failure here leaves the old program running.
+ */
+static uint32_t exec_load_image(const char *path,
+                                const struct exec_vectors *vectors,
+                                struct exec_image *image) {
+    struct elf_load_info info;
+    uint32_t stack_page = USER_STACK_TOP - USER_STACK_SIZE;
+    uint32_t stack_phys;
+    int elf_status;
+
+    image->cr3 = paging_create_address_space();
+    if (!image->cr3) {
+        return SYSCALL_ENOMEM;
+    }
+
+    elf_status = elf_load_from_vfs_into(image->cr3, path, &info);
+    if (elf_status != ELF_SUCCESS) {
+        paging_destroy_address_space(image->cr3);
+        if (elf_status == ELF_ENOENT) return SYSCALL_ENOENT;
+        if (elf_status == ELF_EINVAL) return SYSCALL_EINVAL;
+        if (elf_status == ELF_ENOSPC) return SYSCALL_ENOSPC;
+        return SYSCALL_EIO;
+    }
+
+    stack_phys = frame_alloc();
+    if (!stack_phys) {
+        paging_destroy_address_space(image->cr3);
+        return SYSCALL_ENOMEM;
+    }
+    if (paging_get_physical_address_in_directory(image->cr3, stack_page) != 0 ||
+        !paging_map_page_in_directory(image->cr3, stack_page, stack_phys,
+                                      PAGE_PRESENT | PAGE_WRITABLE |
+                                      PAGE_USER)) {
+        frame_release(stack_phys);
+        paging_destroy_address_space(image->cr3);
+        return SYSCALL_EIO;
+    }
+
+    if (!exec_build_user_stack(image->cr3, vectors, stack_page,
+                               &image->stack_pointer)) {
+        paging_destroy_address_space(image->cr3);
+        return SYSCALL_E2BIG;
+    }
+
+    image->entry = info.entry;
+    return SYSCALL_SUCCESS;
+}
+
+static void exec_reset_frame(struct interrupt_frame *frame,
+                             const struct exec_image *image) {
+    memset(frame, 0, sizeof(*frame));
+    frame->gs = 0x23;
+    frame->fs = 0x23;
+    frame->es = 0x23;
+    frame->ds = 0x23;
+    frame->eip = image->entry;
+    frame->cs = 0x1B;
+    frame->eflags = 0x202;
+    frame->user_esp = image->stack_pointer;
+    frame->user_ss = 0x23;
+}
+
+static void exec_adopt_image(struct process *proc,
+                             const struct exec_image *image,
+                             const char *path) {
+    proc->cr3 = image->cr3;
+    proc->heap_start = PROCESS_HEAP_START;
+    proc->heap_end = PROCESS_HEAP_START;
+    proc->stack_limit = USER_STACK_GROWTH_LIMIT;
+    proc->eip = image->entry;
+    proc->user_stack = (uint32_t *)image->stack_pointer;
+    proc->interrupt_frame = 1;
+    process_set_name(proc, path);
+}
+
+struct process *process_spawn_kernel(const char *path) {
+    struct exec_vectors *vectors;
+    struct exec_image image;
+    struct process *proc;
+    struct interrupt_frame *frame;
+    uint32_t length = (uint32_t)strlen(path) + 1;
+    uint32_t status;
+
+    if (length > EXEC_MAX_STRING_BYTES) {
+        return NULL;
+    }
+    vectors = (struct exec_vectors *)kmalloc(sizeof(*vectors));
+    if (!vectors) {
+        return NULL;
+    }
+    memset(vectors, 0, sizeof(*vectors));
+    memcpy(vectors->data, path, length);
+    vectors->argc = 1;
+    vectors->bytes_used = length;
+    status = exec_load_image(path, vectors, &image);
+    kfree(vectors);
+    if (status != SYSCALL_SUCCESS) {
+        return NULL;
+    }
+
+    proc = process_create(image.entry, 1);
+    if (!proc) {
+        paging_destroy_address_space(image.cr3);
+        return NULL;
+    }
+    frame = (struct interrupt_frame *)(proc->kernel_stack +
+        (KERNEL_STACK_SIZE / sizeof(uint32_t)) -
+        (sizeof(struct interrupt_frame) / sizeof(uint32_t)));
+    exec_reset_frame(frame, &image);
+    proc->esp = (uint32_t)frame;
+    exec_adopt_image(proc, &image, path);
+    proc->pgid = proc->pid;
+    return proc;
+}
+
 static uint32_t syscall_exec(uint32_t path_ptr,
                              uint32_t argv_ptr,
                              uint32_t envp_ptr,
@@ -222,14 +352,9 @@ static uint32_t syscall_exec(uint32_t path_ptr,
     char kernel_path[VFS_MAX_PATH];
     struct exec_vectors *vectors;
     struct process *current;
-    struct elf_load_info info;
-    uint32_t new_cr3;
-    uint32_t stack_page = USER_STACK_TOP - USER_STACK_SIZE;
-    uint32_t stack_phys;
+    struct exec_image image;
     uint32_t old_process_cr3;
-    uint32_t new_stack_pointer;
     uint32_t status;
-    int elf_status;
 
     if (!is_ring3(caller_cs)) {
         return SYSCALL_EPERM;
@@ -254,92 +379,34 @@ static uint32_t syscall_exec(uint32_t path_ptr,
     memset(vectors, 0, sizeof(*vectors));
 
     status = exec_copy_vector(vectors, argv_ptr, 0);
+    if (status == SYSCALL_SUCCESS) {
+        status = exec_copy_vector(vectors, envp_ptr, 1);
+    }
+    if (status == SYSCALL_SUCCESS) {
+        status = exec_load_image(kernel_path, vectors, &image);
+    }
+    kfree(vectors);
     if (status != SYSCALL_SUCCESS) {
-        kfree(vectors);
         return status;
-    }
-    status = exec_copy_vector(vectors, envp_ptr, 1);
-    if (status != SYSCALL_SUCCESS) {
-        kfree(vectors);
-        return status;
-    }
-
-    new_cr3 = paging_create_address_space();
-    if (!new_cr3) {
-        kfree(vectors);
-        return SYSCALL_ENOMEM;
-    }
-
-    elf_status = elf_load_from_vfs_into(new_cr3, kernel_path, &info);
-    if (elf_status != ELF_SUCCESS) {
-        paging_destroy_address_space(new_cr3);
-        kfree(vectors);
-        if (elf_status == ELF_ENOENT) return SYSCALL_ENOENT;
-        if (elf_status == ELF_EINVAL) return SYSCALL_EINVAL;
-        if (elf_status == ELF_ENOSPC) return SYSCALL_ENOSPC;
-        return SYSCALL_EIO;
-    }
-
-    stack_phys = frame_alloc();
-    if (!stack_phys) {
-        paging_destroy_address_space(new_cr3);
-        kfree(vectors);
-        return SYSCALL_ENOMEM;
-    }
-    if (paging_get_physical_address_in_directory(new_cr3, stack_page) != 0 ||
-        !paging_map_page_in_directory(new_cr3, stack_page, stack_phys,
-                                      PAGE_PRESENT | PAGE_WRITABLE |
-                                      PAGE_USER)) {
-        frame_release(stack_phys);
-        paging_destroy_address_space(new_cr3);
-        kfree(vectors);
-        return SYSCALL_EIO;
-    }
-
-    if (!exec_build_user_stack(new_cr3, vectors, stack_page, &new_stack_pointer)) {
-        paging_destroy_address_space(new_cr3);
-        kfree(vectors);
-        return SYSCALL_E2BIG;
     }
 
     serial_puts("PROCESS_EXEC_LOAD_OK\n");
     serial_puts("EXEC loaded entry=");
-    serial_put_uint32(info.entry);
+    serial_put_uint32(image.entry);
     serial_puts("\n");
 
     old_process_cr3 = current->cr3;
     process_fd_close_on_exec(current);
-    current->cr3 = new_cr3;
-    current->heap_start = PROCESS_HEAP_START;
-    current->heap_end = PROCESS_HEAP_START;
-    current->eip = info.entry;
-    current->user_stack = (uint32_t *)new_stack_pointer;
-    current->interrupt_frame = 1;
-    kfree(vectors);
+    exec_adopt_image(current, &image, kernel_path);
 
-    paging_switch_directory(new_cr3);
+    paging_switch_directory(image.cr3);
     paging_destroy_address_space(old_process_cr3);
 
     if (control && control->frame) {
-        struct interrupt_frame *frame = control->frame;
-        frame->edi = 0;
-        frame->esi = 0;
-        frame->ebp = 0;
-        frame->ebx = 0;
-        frame->edx = 0;
-        frame->ecx = 0;
-        frame->gs = 0x23;
-        frame->fs = 0x23;
-        frame->es = 0x23;
-        frame->ds = 0x23;
-        frame->eip = info.entry;
-        frame->cs = 0x1B;
-        frame->eflags = 0x202;
-        frame->user_esp = new_stack_pointer;
-        frame->user_ss = 0x23;
+        exec_reset_frame(control->frame, &image);
     } else {
-        *((uint32_t *)frame_ptr) = info.entry;
-        ((uint32_t *)frame_ptr)[3] = new_stack_pointer;
+        *((uint32_t *)frame_ptr) = image.entry;
+        ((uint32_t *)frame_ptr)[3] = image.stack_pointer;
     }
 
     return SYSCALL_SUCCESS;
@@ -390,6 +457,46 @@ static uint32_t syscall_open(uint32_t path_ptr, uint32_t flags, uint32_t caller_
     return (uint32_t)fd;
 }
 
+/*
+ * Park the current process and hand the CPU to another one. The caller has
+ * already recorded what the process waits for in block_reason.
+ */
+static uint32_t syscall_block(struct process *current,
+                              struct syscall_dispatch_control *control) {
+    uint32_t resume_esp;
+
+    if (!control || !control->frame) {
+        current->block_reason = BLOCK_NONE;
+        return SYSCALL_EAGAIN;
+    }
+    resume_esp = scheduler_block_current((uint32_t)control->frame);
+    if (resume_esp == (uint32_t)control->frame) {
+        current->block_reason = BLOCK_NONE;
+        return SYSCALL_EAGAIN;
+    }
+    control->switch_requested = 1;
+    control->resume_esp = resume_esp;
+    return SYSCALL_SUCCESS;
+}
+
+static uint32_t syscall_console_read(struct process *current,
+                                     uint32_t buffer_ptr, uint32_t count,
+                                     struct syscall_dispatch_control *control) {
+    uint32_t foreground = console_get_foreground();
+    int result;
+
+    /* A background job must not steal what is typed at the shell. */
+    if (foreground != 0 && current->pgid != foreground) {
+        return SYSCALL_EIO;
+    }
+    result = console_read((void *)buffer_ptr, count);
+    if (result != CONSOLE_WOULD_BLOCK) {
+        return (uint32_t)result;
+    }
+    process_begin_console_wait(current, buffer_ptr, count);
+    return syscall_block(current, control);
+}
+
 static uint32_t syscall_read(uint32_t fd, uint32_t buffer_ptr,
                              uint32_t count, uint32_t caller_cs,
                              struct syscall_dispatch_control *control) {
@@ -413,6 +520,9 @@ static uint32_t syscall_read(uint32_t fd, uint32_t buffer_ptr,
         status = vfs_read(handle, (void *)buffer_ptr, count);
         return status < 0 ? syscall_from_vfs_status(status) :
                             (uint32_t)status;
+    }
+    if (kind == PROCESS_FD_CONSOLE) {
+        return syscall_console_read(current, buffer_ptr, count, control);
     }
     if (kind != PROCESS_FD_PIPE_READ) {
         return SYSCALL_EBADF;
@@ -458,6 +568,14 @@ static uint32_t syscall_write(uint32_t fd, uint32_t buffer_ptr,
         status = vfs_write(handle, (const void *)buffer_ptr, count);
         return status < 0 ? syscall_from_vfs_status(status) :
                             (uint32_t)status;
+    }
+    if (kind == PROCESS_FD_CONSOLE) {
+        /* Interrupts are off here, so cap how long one write can take. */
+        if (count > CONSOLE_WRITE_MAX) {
+            count = CONSOLE_WRITE_MAX;
+        }
+        console_write((const void *)buffer_ptr, count);
+        return count;
     }
     if (kind != PROCESS_FD_PIPE_WRITE) {
         return SYSCALL_EBADF;
@@ -531,9 +649,186 @@ static uint32_t syscall_stat(uint32_t path_ptr, uint32_t stat_ptr, uint32_t call
     return SYSCALL_SUCCESS;
 }
 
+static uint32_t syscall_readdir(uint32_t index, uint32_t entry_ptr) {
+    struct sys_dirent entry;
+    struct vfs_stat stat;
+    int status;
+
+    memset(&entry, 0, sizeof(entry));
+    status = vfs_readdir(index, entry.name, &stat);
+    if (status != VFS_SUCCESS) {
+        return syscall_from_vfs_status(status);
+    }
+    entry.size = stat.size;
+    return copy_to_user(entry_ptr, &entry, sizeof(entry)) == UACCESS_SUCCESS ?
+        SYSCALL_SUCCESS : SYSCALL_EFAULT;
+}
+
+static uint32_t syscall_unlink(uint32_t path_ptr) {
+    char path[VFS_MAX_PATH];
+
+    if (syscall_copy_user_string(path, path_ptr, sizeof(path)) != VFS_SUCCESS) {
+        return SYSCALL_EFAULT;
+    }
+    return syscall_from_vfs_status(vfs_unlink(path));
+}
+
+static uint32_t syscall_lseek(const struct process *current, uint32_t fd,
+                              uint32_t offset, uint32_t whence) {
+    enum process_fd_kind kind;
+    int handle;
+    int status;
+
+    if (process_fd_get(current, (int)fd, &kind, &handle) != VFS_SUCCESS) {
+        return SYSCALL_EBADF;
+    }
+    if (kind != PROCESS_FD_VFS) {
+        return SYSCALL_EINVAL;
+    }
+    status = vfs_seek(handle, (int32_t)offset, whence);
+    return status < 0 ? syscall_from_vfs_status(status) : (uint32_t)status;
+}
+
+static uint32_t syscall_procinfo(uint32_t index, uint32_t info_ptr) {
+    const struct process *proc = process_at(index);
+    struct sys_procinfo info;
+
+    if (!proc) {
+        return SYSCALL_ENOENT;
+    }
+    memset(&info, 0, sizeof(info));
+    if (proc->state != PROCESS_DEAD) {
+        info.pid = proc->pid;
+        info.parent_pid = proc->parent_pid;
+        info.pgid = proc->pgid;
+        info.state = proc->state;
+        info.heap_bytes = proc->heap_end - proc->heap_start;
+        info.run_count = proc->run_count;
+        memcpy(info.name, proc->name, sizeof(info.name));
+    }
+    return copy_to_user(info_ptr, &info, sizeof(info)) == UACCESS_SUCCESS ?
+        SYSCALL_SUCCESS : SYSCALL_EFAULT;
+}
+
+static uint32_t syscall_sysinfo(uint32_t info_ptr) {
+    struct sys_sysinfo info;
+
+    memset(&info, 0, sizeof(info));
+    info.total_frames = frame_get_total_count();
+    info.free_frames = frame_get_free_count();
+    info.uptime_ticks = timer_get_ticks();
+    info.process_count = process_get_count();
+    vfs_usage(&info.disk_sectors, &info.disk_free_sectors);
+    info.persistent = (uint32_t)root_is_persistent();
+    return copy_to_user(info_ptr, &info, sizeof(info)) == UACCESS_SUCCESS ?
+        SYSCALL_SUCCESS : SYSCALL_EFAULT;
+}
+
+/* A process may move itself or its own children, as POSIX setpgid does. */
+static uint32_t syscall_setpgid(const struct process *current, uint32_t pid,
+                                uint32_t pgid) {
+    struct process *target = process_get_by_pid(pid ? pid : current->pid);
+
+    if (!target || (target != current && target->parent_pid != current->pid)) {
+        return SYSCALL_ESRCH;
+    }
+    if (target->is_protected) {
+        return SYSCALL_EPERM;
+    }
+    target->pgid = pgid ? pgid : target->pid;
+    return SYSCALL_SUCCESS;
+}
+
+/*
+ * The first caller that has the terminal owns it; only the owner may hand the
+ * foreground to other groups, so a job cannot grab the terminal for itself.
+ */
+static uint32_t syscall_tcsetpgrp(struct process *current, uint32_t pgid) {
+    uint32_t foreground = console_get_foreground();
+
+    if (!current->controls_terminal && foreground != 0 &&
+        foreground != current->pgid) {
+        return SYSCALL_EPERM;
+    }
+    if (!current->controls_terminal) {
+        for (uint32_t i = 0; process_at(i); i++) {
+            if (process_at(i)->state != PROCESS_DEAD &&
+                process_at(i)->controls_terminal) {
+                return SYSCALL_EPERM;
+            }
+        }
+        current->controls_terminal = 1;
+    }
+    console_set_foreground(pgid ? pgid : current->pgid);
+    return SYSCALL_SUCCESS;
+}
+
+static uint32_t syscall_sleep(struct process *current, uint32_t milliseconds,
+                              struct syscall_dispatch_control *control) {
+    uint32_t ticks = milliseconds / 10 + (milliseconds % 10 != 0);
+
+    if (ticks == 0) {
+        return SYSCALL_SUCCESS;
+    }
+    /* Beyond this the signed tick comparison could not order the deadline. */
+    if (ticks > 0x7FFFFFFFu / 2) {
+        return SYSCALL_EINVAL;
+    }
+    process_begin_sleep(current, timer_get_ticks() + ticks);
+    return syscall_block(current, control);
+}
+
 // Check if caller is from ring 3 (user mode)
 static int is_ring3(uint32_t caller_cs) {
     return (caller_cs & 0x03) == 0x03;
+}
+
+/* System calls the shell and its programs rely on. Ring 3 is checked already. */
+static uint32_t syscall_userland(uint32_t syscall_num, uint32_t arg1,
+                                 uint32_t arg2, uint32_t arg3,
+                                 struct process *current,
+                                 struct syscall_dispatch_control *control) {
+    switch (syscall_num) {
+        case SYS_DUP2: {
+            int fd = process_fd_duplicate(current, (int)arg1, (int)arg2);
+            return fd < 0 ? syscall_from_vfs_status(fd) : (uint32_t)fd;
+        }
+        case SYS_LSEEK:
+            return syscall_lseek(current, arg1, arg2, arg3);
+        case SYS_READDIR:
+            return syscall_readdir(arg1, arg2);
+        case SYS_UNLINK:
+            return syscall_unlink(arg1);
+        case SYS_SLEEP:
+            return syscall_sleep(current, arg1, control);
+        case SYS_YIELD:
+            if (control && control->frame) {
+                control->resume_esp =
+                    scheduler_preempt((uint32_t)control->frame);
+                control->switch_requested = 1;
+            }
+            return SYSCALL_SUCCESS;
+        case SYS_PROCINFO:
+            return syscall_procinfo(arg1, arg2);
+        case SYS_SYSINFO:
+            return syscall_sysinfo(arg1);
+        case SYS_REBOOT:
+            if (arg1 == SYS_REBOOT_RESTART) {
+                power_restart();
+            } else if (arg1 == SYS_REBOOT_POWEROFF) {
+                power_off();
+            }
+            return SYSCALL_EINVAL;
+        case SYS_SETPGID:
+            return syscall_setpgid(current, arg1, arg2);
+        case SYS_TCSETPGRP:
+            return syscall_tcsetpgrp(current, arg1);
+        case SYS_SYNC:
+            return ata_flush_all() == BLKDEV_SUCCESS ? SYSCALL_SUCCESS :
+                                                       SYSCALL_EIO;
+        default:
+            return SYSCALL_ENOSYS;
+    }
 }
 
 static uint32_t syscall_handle(uint32_t syscall_num,
@@ -570,20 +865,37 @@ static uint32_t syscall_handle(uint32_t syscall_num,
             if (len >= 4096) {
                 return SYSCALL_EFAULT;  // String too long or not null-terminated
             }
-            vga_puts(str);
+            if (console_active()) {
+                console_write(str, len);
+            } else {
+                vga_puts(str);
+            }
             return SYSCALL_SUCCESS;
         }
         case SYS_GETCHAR:
             if (!is_ring3(caller_cs)) {
                 return SYSCALL_EPERM;
             }
-            return (uint32_t)keyboard_getchar();
+            /*
+             * Never wait here: system calls run with interrupts off, so the
+             * key that would end the wait could not arrive.
+             */
+            {
+                char key;
+                int got = console_active() ? console_read(&key, 1) == 1 :
+                                             keyboard_try_getchar(&key);
+                return got ? (uint32_t)(uint8_t)key : SYSCALL_EAGAIN;
+            }
 
         case SYS_CLEAR:
             if (!is_ring3(caller_cs)) {
                 return SYSCALL_EPERM;
             }
-            vga_clear();
+            if (console_active()) {
+                console_clear();
+            } else {
+                vga_clear();
+            }
             return SYSCALL_SUCCESS;
 
         case SYS_UPTIME:
@@ -947,7 +1259,8 @@ static uint32_t syscall_handle(uint32_t syscall_num,
                 return SYSCALL_EINVAL;
             }
 
-            process_mark_exit(current, arg1);
+            /* Bit 31 is reserved for kernel-reported faults. */
+            process_mark_exit(current, arg1 & 0xFFu);
             control->switch_requested = 1;
             control->resume_esp =
                 scheduler_exit_current((uint32_t)control->frame);
@@ -1221,6 +1534,10 @@ static uint32_t syscall_handle(uint32_t syscall_num,
                 return SYSCALL_EINVAL;
             }
 
+            if (target->is_protected) {
+                return SYSCALL_EPERM;
+            }
+
             if (process_send_signal(target, arg2) != 0) {
                 return SYSCALL_ESRCH;
             }
@@ -1241,6 +1558,30 @@ static uint32_t syscall_handle(uint32_t syscall_num,
             }
 
             return current->pending_signals;
+        }
+
+        case SYS_DUP2:
+        case SYS_LSEEK:
+        case SYS_READDIR:
+        case SYS_UNLINK:
+        case SYS_SLEEP:
+        case SYS_YIELD:
+        case SYS_PROCINFO:
+        case SYS_SYSINFO:
+        case SYS_REBOOT:
+        case SYS_SETPGID:
+        case SYS_TCSETPGRP:
+        case SYS_SYNC: {
+            struct process *current = process_get_current();
+
+            if (!is_ring3(caller_cs)) {
+                return SYSCALL_EPERM;
+            }
+            if (!current) {
+                return SYSCALL_EINVAL;
+            }
+            return syscall_userland(syscall_num, arg1, arg2, arg3, current,
+                                    control);
         }
 
         default:

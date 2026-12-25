@@ -3,6 +3,7 @@
 #include "paging.h"
 #include "process.h"
 #include "scheduler.h"
+#include "syscall.h"
 #include "vm.h"
 #include <stdint.h>
 #include <stddef.h>
@@ -134,13 +135,64 @@ uint32_t page_fault_dispatch(uint32_t frame_esp, uint32_t error_code) {
             } else if (result == VM_FAULT_OOM) {
                 exit_code = VM_EXIT_OOM;
             }
-            process_mark_exit(current, exit_code);
-            return scheduler_exit_current(frame_esp);
+            process_mark_fault_exit(current, SIGSEGV, exit_code);
+            return process_deliver_signals(scheduler_exit_current(frame_esp));
         }
     }
 
     exception_handler(14, error_code);
     return 0;
+}
+
+static uint32_t signal_for_vector(uint32_t vector) {
+    switch (vector) {
+        case 0:   /* divide error */
+        case 7:   /* FPU use: this kernel does not save FPU state */
+        case 16:  /* x87 error */
+        case 19:  /* SIMD error */
+            return SIGFPE;
+        case 1:   /* debug */
+        case 3:   /* breakpoint */
+            return SIGTRAP;
+        case 6:   /* invalid opcode */
+            return SIGILL;
+        default:
+            return SIGSEGV;
+    }
+}
+
+/*
+ * Exceptions other than page faults. A fault in ring 3 is that program's
+ * problem and ends only that program; a fault in ring 0 is a kernel bug and
+ * still panics.
+ */
+uint32_t exception_dispatch(uint32_t frame_esp, uint32_t vector,
+                            uint32_t error_code) {
+    const struct interrupt_frame *frame =
+        (const struct interrupt_frame *)frame_esp;
+    struct process *current = scheduler_get_current();
+
+    if (frame && (frame->cs & 0x03) == 0x03 && current) {
+        process_mark_fault_exit(current, signal_for_vector(vector),
+                                0x80000000u | vector);
+        return process_deliver_signals(scheduler_exit_current(frame_esp));
+    }
+
+    exception_handler(vector, error_code);
+    return 0;
+}
+
+/*
+ * No FPU context is saved on a task switch, so FPU registers would leak data
+ * between processes. With EM set every FPU instruction traps instead.
+ */
+static void fpu_disable(void) {
+    uint32_t cr0;
+
+    asm volatile("mov %%cr0, %0" : "=r"(cr0));
+    cr0 |= 0x04u;
+    cr0 &= ~0x02u;
+    asm volatile("mov %0, %%cr0" : : "r"(cr0));
 }
 
 void exception_handler(uint32_t vector, uint32_t error_code) {
@@ -190,20 +242,23 @@ void idt_init(void) {
 
     pic_remap();
 
-    extern void isr_stub_0(void);
-    extern void isr_stub_6(void);
-    extern void isr_stub_13(void);
+    extern const uint32_t exception_stub_table[32];
     extern void isr_stub_14(void);
     extern void isr_stub_32(void);
     extern void isr_stub_33(void);
 
-    idt_set_gate(0, (uint32_t)isr_stub_0, 0x08, 0x8E);
-    idt_set_gate(6, (uint32_t)isr_stub_6, 0x08, 0x8E);
-    idt_set_gate(13, (uint32_t)isr_stub_13, 0x08, 0x8E);
+    for (int vector = 0; vector < 32; vector++) {
+        if (exception_stub_table[vector]) {
+            /* Ring 3 may raise int3 itself; every other vector is CPU-only. */
+            idt_set_gate((uint8_t)vector, exception_stub_table[vector], 0x08,
+                         vector == 3 ? 0xEE : 0x8E);
+        }
+    }
     idt_set_gate(14, (uint32_t)isr_stub_14, 0x08, 0x8E);
     idt_set_gate(32, (uint32_t)isr_stub_32, 0x08, 0x8E);
     idt_set_gate(33, (uint32_t)isr_stub_33, 0x08, 0x8E);
 
+    fpu_disable();
     asm volatile("lidt %0" : : "m"(idtp));
     asm volatile("sti");
 }

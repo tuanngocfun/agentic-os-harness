@@ -10,12 +10,20 @@ static uint32_t page_align_down(uint32_t value) {
     return value & ~(VM_PAGE_SIZE - 1);
 }
 
-static int is_stack_guard_fault(uint32_t fault_addr) {
-    return fault_addr >= USER_STACK_GUARD_BOTTOM &&
-           fault_addr < USER_STACK_BOTTOM;
+static int is_stack_guard_fault(const struct process *proc,
+                                uint32_t fault_addr) {
+    uint32_t floor = process_stack_floor(proc);
+
+    return fault_addr >= floor - VM_PAGE_SIZE && fault_addr < floor;
 }
 
-static enum vm_fault_result demand_map_heap_page(struct process *proc,
+/* Heap below brk, or the growable part of the stack: zero-filled on demand. */
+static int is_demand_page(const struct process *proc, uint32_t addr) {
+    return (addr >= proc->heap_start && addr < proc->heap_end) ||
+           (addr >= process_stack_floor(proc) && addr < USER_STACK_BOTTOM);
+}
+
+static enum vm_fault_result demand_map_page(struct process *proc,
                                                   uint32_t page) {
     uint32_t phys = frame_alloc();
 
@@ -38,7 +46,7 @@ enum vm_fault_result vm_prepare_user_write_page(struct process *proc,
 
     if (!proc || !proc->cr3 || (page & (VM_PAGE_SIZE - 1)) != 0 ||
         page < USER_SPACE_START || page >= USER_SPACE_END ||
-        is_stack_guard_fault(page)) {
+        is_stack_guard_fault(proc, page)) {
         return VM_FAULT_FATAL;
     }
 
@@ -52,9 +60,26 @@ enum vm_fault_result vm_prepare_user_write_page(struct process *proc,
         return paging_resolve_cow_fault(proc->cr3, page) ?
             VM_FAULT_HANDLED : VM_FAULT_OOM;
     }
-    if ((flags & PAGE_PRESENT) == 0 &&
-        page >= proc->heap_start && page < proc->heap_end) {
-        return demand_map_heap_page(proc, page);
+    if ((flags & PAGE_PRESENT) == 0 && is_demand_page(proc, page)) {
+        return demand_map_page(proc, page);
+    }
+    return VM_FAULT_FATAL;
+}
+
+enum vm_fault_result vm_prepare_user_read_page(struct process *proc,
+                                               uint32_t page) {
+    uint32_t flags;
+
+    if (!proc || !proc->cr3 || (page & (VM_PAGE_SIZE - 1)) != 0 ||
+        page < USER_SPACE_START || page >= USER_SPACE_END) {
+        return VM_FAULT_FATAL;
+    }
+    flags = paging_get_page_flags_in_directory(proc->cr3, page);
+    if ((flags & (PAGE_PRESENT | PAGE_USER)) == (PAGE_PRESENT | PAGE_USER)) {
+        return VM_FAULT_HANDLED;
+    }
+    if ((flags & PAGE_PRESENT) == 0 && is_demand_page(proc, page)) {
+        return demand_map_page(proc, page);
     }
     return VM_FAULT_FATAL;
 }
@@ -81,11 +106,11 @@ enum vm_fault_result vm_handle_page_fault(struct process *proc,
     }
 
     if ((error_code & VM_FAULT_PRESENT) == 0) {
-        if (is_stack_guard_fault(fault_addr)) {
+        if (is_stack_guard_fault(proc, fault_addr)) {
             return VM_FAULT_GUARD;
         }
-        if (fault_addr >= proc->heap_start && fault_addr < proc->heap_end) {
-            return demand_map_heap_page(proc, page);
+        if (is_demand_page(proc, fault_addr)) {
+            return demand_map_page(proc, page);
         }
     }
 

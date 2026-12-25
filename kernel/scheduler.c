@@ -8,6 +8,7 @@
 
 static struct process *ready_queue = NULL;
 static struct process *current = NULL;
+static struct process *idle_task = NULL;
 static uint32_t schedule_count = 0;
 static int scheduler_initialized = 0;
 static int preemption_enabled = 0;
@@ -100,7 +101,9 @@ static void scheduler_schedule_locked(void) {
 
     if (current && current->state == PROCESS_RUNNING) {
         current->state = PROCESS_READY;
-        enqueue(current);
+        if (current != idle_task) {
+            enqueue(current);
+        }
     }
 
     age_ready_queue();
@@ -115,6 +118,7 @@ static void scheduler_schedule_locked(void) {
 void scheduler_init(void) {
     ready_queue = NULL;
     current = NULL;
+    idle_task = NULL;
     schedule_count = 0;
     scheduler_initialized = 1;
     preemption_enabled = 0;
@@ -187,6 +191,9 @@ static uint32_t scheduler_stop_current_locked(uint32_t interrupted_esp,
     stopped->state = stopped_state;
 
     next = dequeue_best();
+    if (!next && idle_task && idle_task != stopped) {
+        next = idle_task;
+    }
     if (!next || !next->interrupt_frame || next->esp == 0) {
         if (next) {
             enqueue(next);
@@ -229,6 +236,12 @@ uint32_t scheduler_exit_current(uint32_t interrupted_esp) {
 void scheduler_set_preemption_enabled(int enabled) {
     uint32_t flags = irq_save();
     preemption_enabled = enabled ? 1 : 0;
+    irq_restore(flags);
+}
+
+void scheduler_set_idle(struct process *proc) {
+    uint32_t flags = irq_save();
+    idle_task = proc;
     irq_restore(flags);
 }
 

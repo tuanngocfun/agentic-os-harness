@@ -10,6 +10,9 @@
 #define USER_STACK_TOP 0xB0000000u
 #define USER_STACK_BOTTOM (USER_STACK_TOP - USER_STACK_SIZE)
 #define USER_STACK_GUARD_BOTTOM (USER_STACK_BOTTOM - USER_STACK_SIZE)
+/* Stacks of exec'd programs grow on demand down to this limit. */
+#define USER_STACK_GROWTH_LIMIT (USER_STACK_TOP - 0x10000u)
+#define PROCESS_NAME_MAX 32
 #define PROCESS_DEFAULT_PRIORITY 1
 #define PROCESS_MAX_PRIORITY 16
 #define PROCESS_HEAP_START 0x90000000u
@@ -22,14 +25,17 @@ enum block_reason {
     BLOCK_NONE = 0,
     BLOCK_WAIT_CHILD,
     BLOCK_PIPE_READ,
-    BLOCK_PIPE_WRITE
+    BLOCK_PIPE_WRITE,
+    BLOCK_CONSOLE_READ,
+    BLOCK_SLEEP
 };
 
 enum process_fd_kind {
     PROCESS_FD_NONE = 0,
     PROCESS_FD_VFS,
     PROCESS_FD_PIPE_READ,
-    PROCESS_FD_PIPE_WRITE
+    PROCESS_FD_PIPE_WRITE,
+    PROCESS_FD_CONSOLE
 };
 
 struct process_fd {
@@ -79,6 +85,13 @@ struct process {
     int32_t blocked_fd;
     uint32_t blocked_buffer;
     uint32_t blocked_count;
+    uint32_t wake_tick;         // Timer tick that ends a BLOCK_SLEEP
+
+    // Identity and terminal control
+    char name[PROCESS_NAME_MAX];
+    uint32_t pgid;              // Process group, inherited across fork
+    uint32_t is_protected;      // Kernel task or init: ring 3 cannot signal it
+    uint32_t controls_terminal; // Survives Ctrl-C (the interactive shell)
 
     // Signal state
     uint32_t pending_signals;   // Bitmask of pending signals (bits 0-31)
@@ -87,6 +100,7 @@ struct process {
     // Memory management
     uint32_t heap_start;        // User heap start address
     uint32_t heap_end;          // Current heap end (brk)
+    uint32_t stack_limit;       // Lowest growable stack address (0 = fixed)
 
     // Local descriptors reference refcounted VFS open-file descriptions.
     struct process_fd fds[PROCESS_MAX_FDS];
@@ -122,6 +136,8 @@ int process_fd_resolve(const struct process *proc, int fd);
 int process_fd_close(struct process *proc, int fd);
 void process_fd_close_on_exec(struct process *proc);
 void process_fd_close_all(struct process *proc);
+/* Make new_fd refer to the same open object as old_fd, closing new_fd first. */
+int process_fd_duplicate(struct process *proc, int old_fd, int new_fd);
 int process_fd_inherit(struct process *child, const struct process *parent);
 
 /* Waitpid helpers */
@@ -134,6 +150,25 @@ int process_has_exited_child(uint32_t parent_pid);
 void process_wake_pipe_waiter(int pipe_index, enum block_reason reason);
 void process_begin_pipe_wait(struct process *proc, enum block_reason reason,
                              int fd, uint32_t buffer, uint32_t count);
+
+/* Console and timer wakeups, called from interrupt context. */
+void process_begin_console_wait(struct process *proc, uint32_t buffer,
+                                uint32_t count);
+void process_wake_console_reader(void);
+void process_begin_sleep(struct process *proc, uint32_t wake_tick);
+void process_wake_sleepers(uint32_t now);
+
+/* Table slot `index`, or NULL past the end. Slots may be PROCESS_DEAD. */
+struct process *process_at(uint32_t index);
+void process_set_name(struct process *proc, const char *path);
+/* Lowest address the stack may reach; the guard page sits right below it. */
+uint32_t process_stack_floor(const struct process *proc);
+
+/* Ctrl-C: end every ordinary process in the group. Returns how many. */
+int process_interrupt_group(uint32_t pgid);
+/* End the current process after a CPU exception raised in ring 3. */
+void process_mark_fault_exit(struct process *proc, uint32_t signum,
+                             uint32_t exit_code);
 
 /* Signal helpers */
 void process_signal_init(struct process *proc);

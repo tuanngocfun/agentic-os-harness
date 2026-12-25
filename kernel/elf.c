@@ -3,6 +3,7 @@
 #include "paging.h"
 #include "string.h"
 #include "vfs.h"
+#include "allocator.h"
 #include <stdint.h>
 
 #define ELF_MAGIC0 0x7F
@@ -45,8 +46,6 @@ struct elf32_program_header {
     uint32_t align;
 } __attribute__((packed));
 
-static uint8_t elf_file_buffer[ELF_MAX_IMAGE_SIZE];
-
 static uint32_t align_down(uint32_t value) {
     return value & ~(FRAME_SIZE - 1);
 }
@@ -83,12 +82,15 @@ static int range_inside_user_space(uint32_t start, uint32_t size) {
     return (start + size) <= ELF_USER_LOAD_MAX;
 }
 
-static int read_file_into_buffer(const char *path, uint32_t *size_out) {
+/* On success the caller owns *image_out and must kfree() it. */
+static int read_file_into_buffer(const char *path, uint8_t **image_out,
+                                 uint32_t *size_out) {
     struct vfs_stat stat;
+    uint8_t *image;
     uint32_t done = 0;
     int fd;
 
-    if (!path || !size_out) {
+    if (!path || !image_out || !size_out) {
         return ELF_EINVAL;
     }
 
@@ -107,20 +109,28 @@ static int read_file_into_buffer(const char *path, uint32_t *size_out) {
     if (fd < 0) {
         return fd == VFS_ENOENT ? ELF_ENOENT : ELF_EIO;
     }
+    image = kmalloc(stat.size);
+    if (!image) {
+        vfs_close(fd);
+        return ELF_ENOSPC;
+    }
 
     while (done < stat.size) {
-        int count = vfs_read(fd, elf_file_buffer + done, stat.size - done);
+        int count = vfs_read(fd, image + done, stat.size - done);
         if (count <= 0) {
             vfs_close(fd);
+            kfree(image);
             return ELF_EIO;
         }
         done += (uint32_t)count;
     }
 
     if (vfs_close(fd) != VFS_SUCCESS || done != stat.size) {
+        kfree(image);
         return ELF_EIO;
     }
 
+    *image_out = image;
     *size_out = stat.size;
     return ELF_SUCCESS;
 }
@@ -253,11 +263,11 @@ static int protect_segment_pages(uint32_t vaddr, uint32_t memsz,
     return ELF_SUCCESS;
 }
 
-int elf_load_from_vfs(const char *path, struct elf_load_info *out) {
+static int elf_load_image(const uint8_t *image, uint32_t file_size,
+                          struct elf_load_info *out) {
     const struct elf32_header *header;
     uint32_t segment_page_starts[ELF_MAX_SEGMENTS];
     uint32_t segment_page_ends[ELF_MAX_SEGMENTS];
-    uint32_t file_size;
     uint32_t segment_count = 0;
     uint32_t loaded_bytes = 0;
     uint32_t load_memory = 0;
@@ -265,18 +275,7 @@ int elf_load_from_vfs(const char *path, struct elf_load_info *out) {
     uint32_t load_end = 0;
     int status;
 
-    if (!out) {
-        return ELF_EINVAL;
-    }
-
-    memset(out, 0, sizeof(*out));
-
-    status = read_file_into_buffer(path, &file_size);
-    if (status != ELF_SUCCESS) {
-        return status;
-    }
-
-    header = (const struct elf32_header *)elf_file_buffer;
+    header = (const struct elf32_header *)image;
     status = validate_header(header, file_size);
     if (status != ELF_SUCCESS) {
         return status;
@@ -284,7 +283,7 @@ int elf_load_from_vfs(const char *path, struct elf_load_info *out) {
 
     for (uint32_t i = 0; i < header->phnum; i++) {
         const struct elf32_program_header *ph =
-            (const struct elf32_program_header *)(elf_file_buffer + header->phoff +
+            (const struct elf32_program_header *)(image + header->phoff +
                                                   i * sizeof(struct elf32_program_header));
         status = validate_segment(ph, file_size);
         if (status != ELF_SUCCESS) {
@@ -325,7 +324,7 @@ int elf_load_from_vfs(const char *path, struct elf_load_info *out) {
 
     for (uint32_t i = 0; i < header->phnum; i++) {
         const struct elf32_program_header *ph =
-            (const struct elf32_program_header *)(elf_file_buffer + header->phoff +
+            (const struct elf32_program_header *)(image + header->phoff +
                                                   i * sizeof(struct elf32_program_header));
         if (ph->type != ELF_PT_LOAD) {
             continue;
@@ -337,7 +336,7 @@ int elf_load_from_vfs(const char *path, struct elf_load_info *out) {
         }
 
         memset((void *)ph->vaddr, 0, ph->memsz);
-        memcpy((void *)ph->vaddr, elf_file_buffer + ph->offset, ph->filesz);
+        memcpy((void *)ph->vaddr, image + ph->offset, ph->filesz);
         status = protect_segment_pages(ph->vaddr, ph->memsz, ph->flags);
         if (status != ELF_SUCCESS) {
             return status;
@@ -351,6 +350,25 @@ int elf_load_from_vfs(const char *path, struct elf_load_info *out) {
     out->loaded_bytes = loaded_bytes;
     out->segment_count = segment_count;
     return ELF_SUCCESS;
+}
+
+int elf_load_from_vfs(const char *path, struct elf_load_info *out) {
+    uint8_t *image;
+    uint32_t file_size;
+    int status;
+
+    if (!out) {
+        return ELF_EINVAL;
+    }
+    memset(out, 0, sizeof(*out));
+
+    status = read_file_into_buffer(path, &image, &file_size);
+    if (status != ELF_SUCCESS) {
+        return status;
+    }
+    status = elf_load_image(image, file_size, out);
+    kfree(image);
+    return status;
 }
 
 int elf_load_from_vfs_into(uint32_t cr3, const char *path, struct elf_load_info *out) {

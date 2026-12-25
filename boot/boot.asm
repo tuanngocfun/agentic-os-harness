@@ -100,5 +100,15 @@ DAP_SEGMENT: dw 0
 DAP_LBA_LOW: dd 0
 DAP_LBA_HIGH: dd 0
 
+; Partition table. Entry 1 is the SimpleFS root; its bounds come from the
+; Makefile so the image layout has a single source of truth.
+times 446 - ($ - $$) db 0
+    db 0x00                     ; not flagged active: this loader ignores it
+    db 0xFE, 0xFF, 0xFF         ; CHS start, saturated: use the LBA fields
+    db FS_PARTITION_TYPE
+    db 0xFE, 0xFF, 0xFF         ; CHS end, saturated
+    dd FS_PARTITION_LBA
+    dd FS_PARTITION_SECTORS
+
 times 510 - ($ - $$) db 0
 dw 0xAA55
