@@ -2,6 +2,8 @@
 # Files made in the guest must survive ordinary `make run-serial` launches,
 # rebuilds, and `make clean`; only `make reset-disk` may delete them.
 set -u
+# Options meant for the outer make, such as -B, would change the ones below.
+unset MAKEFLAGS MFLAGS
 
 PATH="${TOOLCHAIN_PATH:-/home/ngocnt/opt/cross/bin:/home/ngocnt/opt/bin}:$PATH"
 
@@ -29,22 +31,38 @@ fail() {
   exit 1
 }
 
+# Stands in for QEMU to hash the disk at the moment it boots.
+cat > "$work/qemu" <<'QEMU'
+#!/usr/bin/env bash
+sha256sum < "$BOOT_DISK" > "$BOOT_HASH" || exit 1
+exec "$REAL_QEMU" "$@"
+QEMU
+chmod +x "$work/qemu"
+
+# launch SCENARIO EXPECTED: boot $disk, which must equal EXPECTED at that time.
 launch() {
   scenario="$1"
+  expected="$(sha256sum < "$2" | cut -d ' ' -f 1)"
   TASK_NAME="guest-disk-$scenario"
   SERIAL_LOG="$BUILD_DIR/serial.guest_disk.log"
   QEMU_LOG="$BUILD_DIR/qemu.guest_disk.log"
   qemu_runtime_begin || exit 1
-  timeout 120 python3 "$SCRIPTS/userland_driver.py" "$scenario" \
-    "$QEMU_RUNTIME_QEMU_PATH" "$disk" "$SERIAL_LOG" unused 2>"$QEMU_LOG"
+  BOOT_DISK="$disk" BOOT_HASH="$work/booted" \
+    REAL_QEMU="$QEMU_RUNTIME_QEMU_PATH" \
+    timeout 120 python3 "$SCRIPTS/userland_driver.py" "$scenario" \
+    "$work/qemu" "$disk" "$SERIAL_LOG" unused 2>"$QEMU_LOG"
   status=$?
   cat "$QEMU_LOG" >&2
   # The machine booted $disk, not the template that the preflight checked.
+  QEMU_RUNTIME_BOOTED_SHA="$(cut -d ' ' -f 1 "$work/booted")"
+  [ "$QEMU_RUNTIME_BOOTED_SHA" = "$expected" ] ||
+    fail "$scenario booted a disk that differs from $2"
   OS_IMG="$disk" qemu_runtime_verify "$status" interactive ||
     fail "$scenario failed"
   tail -n 1 "$QEMU_RUNTIME_EVIDENCE_LOG" | grep -Fq \
     "\"os_image\":\"$disk\",\"os_image_sha256\":\"$(sha256sum < "$disk" |
-      cut -d ' ' -f 1)\"" || fail "the evidence is not about $disk"
+      cut -d ' ' -f 1)\",\"booted_image_sha256\":\"$expected\"" ||
+    fail "the evidence is not about $disk"
 }
 
 files_hash() {
@@ -55,8 +73,8 @@ echo "=== Testing The Guest Disk ==="
 [ -f "$OS_IMG" ] || fail "$OS_IMG not found; run make all first"
 qemu_runtime_preflight || exit 1
 
-launch first-launch
-launch next-launch
+launch first-launch "$OS_IMG"
+launch next-launch "$disk"
 
 before="$(files_hash)"
 image_time="$(stat -c %y "$OS_IMG")"
@@ -74,10 +92,11 @@ make guest-disk DISK="$disk" || fail "make guest-disk failed"
 cmp -n "$((FS_PARTITION_LBA * 512))" "$OS_IMG" "$disk" ||
   fail "the new kernel was not installed"
 echo "[PASS] a rebuild updates the kernel and keeps the files"
-launch next-launch
+launch next-launch "$disk"
 
-[ "$(make -n clean | grep -c disk.img)" = 0 ] ||
-  fail "make clean touches the guest disk"
+[ "$(make --no-print-directory -n clean | grep -v '^test ')" = \
+  "rm -rf $BUILD_DIR" ] ||
+  fail "make clean does more than delete $BUILD_DIR"
 
 # Every spelling of a path in the build directory must be refused before
 # anything is created, changed, or deleted.
@@ -176,6 +195,21 @@ make reset-disk DISK="$work/twice.img" >/dev/null ||
   fail "the disk stayed locked after its guest ended"
 echo "[PASS] the disk of a running guest is left alone"
 
+# Files with names like our temporary ones belong to somebody else.
+echo precious > "$work/precious"
+cp "$work/precious" "$work/plain.img.tmp"
+ln -s "$work/precious" "$work/linked.img.tmp"
+mkdir "$work/folder.img.tmp"
+for name in plain linked folder; do
+  prepare "$work/$name.img" >/dev/null && cmp "$OS_IMG" "$work/$name.img" ||
+    fail "a first launch next to $name.img.tmp failed"
+done
+cmp "$work/precious" "$work/plain.img.tmp" && [ -L "$work/linked.img.tmp" ] &&
+  [ "$(cat "$work/precious")" = precious ] &&
+  [ -z "$(ls -A "$work/folder.img.tmp")" ] ||
+  fail "a first launch damaged a neighbouring file"
+echo "[PASS] a first launch leaves neighbouring files alone"
+
 # A file size limit stands in for a full host disk.
 mkdir "$work/full"
 if (ulimit -c 0 -f 1000; prepare "$work/full/new.img") >/dev/null 2>&1 ||
@@ -209,6 +243,10 @@ fi
 echo "[PASS] a full host disk costs neither files nor a broken image"
 
 echo "not a guest disk" > "$work/photo.img"
+if make guest-disk DISK="$work/photo.img" >"$work/output" 2>&1 ||
+   ! grep -q "choose another DISK" "$work/output"; then
+  fail "a file that is not a guest disk: $(cat "$work/output")"
+fi
 if make reset-disk DISK="$work/photo.img" >/dev/null 2>&1 ||
    [ ! -e "$work/photo.img" ]; then
   fail "make reset-disk deleted a file that is not a guest disk"

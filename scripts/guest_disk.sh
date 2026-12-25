@@ -28,6 +28,7 @@ is_guest_disk() {
 # QEMU holds locks on the disk of a running guest, so this one fails then.
 check_not_running() {
   [ -w "$disk" ] || fail "$disk is not writable"
+  command -v python3 >/dev/null || fail "python3 is missing"
   python3 -c 'import fcntl, sys
 fcntl.lockf(open(sys.argv[1], "r+b"), fcntl.LOCK_EX | fcntl.LOCK_NB)' \
     "$disk" 2>/dev/null ||
@@ -89,14 +90,18 @@ is_guest_disk "$image" ||
 if [ ! -e "$disk" ]; then
   [ -d "$(dirname -- "$disk")" ] ||
     fail "the directory for DISK does not exist: $(dirname -- "$disk")"
-  trap 'rm -f -- "$disk.tmp"' EXIT
-  cp -- "$image" "$disk.tmp"
-  mv -- "$disk.tmp" "$disk"
+  # A new name, because "$disk.tmp" could be somebody's file.
+  tmp="$(mktemp -- "$disk.XXXXXX.tmp")"
+  trap 'rm -f -- "$tmp"' EXIT
+  cp -- "$image" "$tmp"
+  mv -- "$tmp" "$disk"
   echo "Created $disk."
   exit 0
 fi
 
 [ ! "$image" -ef "$disk" ] || fail "DISK must not be the build image"
+is_guest_disk "$disk" ||
+  fail "$disk is not a disk made by 'make run'; choose another DISK"
 if [ "$(stat -c %s "$image")" != "$(stat -c %s "$disk")" ] ||
    [ "$(partition_entry "$image")" != "$(partition_entry "$disk")" ]; then
   fail "$disk has a different layout from this build. Save what you need" \
