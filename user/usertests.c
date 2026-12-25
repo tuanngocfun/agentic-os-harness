@@ -166,6 +166,36 @@ static void test_pipe_stream(void) {
                               status == 0);
 }
 
+/* Closing the last writer must reach every process blocked on the pipe. */
+static void test_pipe_readers(void) {
+    uint32_t status = 0;
+    int children[2];
+    int fds[2];
+    int ok = 1;
+
+    (void)pipe(fds);
+    for (int i = 0; i < 2; i++) {
+        children[i] = fork();
+        if (children[i] == 0) {
+            char byte;
+            (void)close(fds[1]);
+            exit(read(fds[0], &byte, 1));
+        }
+    }
+    (void)sleep_ms(50);
+    (void)close(fds[0]);
+    (void)close(fds[1]);
+    (void)sleep_ms(50);
+    for (int i = 0; i < 2; i++) {
+        ok &= waitpid(children[i], &status, WNOHANG) == children[i] &&
+              status == 0;
+        (void)kill(children[i], SIGKILL);
+    }
+    check("pipe end reaches all readers", ok);
+    while (waitpid(-1, &status, WNOHANG) > 0) {
+    }
+}
+
 static void test_processes(void) {
     struct sys_sysinfo start;
     struct sys_sysinfo end;
@@ -338,6 +368,7 @@ int main(void) {
     test_disk_full();
     test_descriptors();
     test_pipe_stream();
+    test_pipe_readers();
     test_processes();
     test_fork_limit();
     test_memory();

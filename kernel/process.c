@@ -690,8 +690,8 @@ void process_wake_pipe_waiter(int pipe_index, enum block_reason reason) {
         }
         if ((kind == PROCESS_FD_PIPE_READ || kind == PROCESS_FD_PIPE_WRITE) &&
             pipe_handle_index(handle) == pipe_index) {
+            /* Wake them all: end of file concerns every reader. */
             scheduler_wake(proc);
-            return;
         }
     }
 }
@@ -714,6 +714,12 @@ void process_mark_exit(struct process *proc, uint32_t exit_code) {
     process_fd_close_all(proc);
     proc->state = PROCESS_ZOMBIE;
     proc->block_reason = BLOCK_NONE;
+    if (proc->controls_terminal) {
+        /* Free the terminal for the next shell and end the job it left. */
+        proc->controls_terminal = 0;
+        (void)process_interrupt_group(console_get_foreground());
+        console_set_foreground(0);
+    }
 
     encoded_status = proc->killed_by_signal ?
         W_EXITCODE(0, proc->killed_by_signal) : W_EXITCODE(proc->exit_code, 0);
@@ -811,9 +817,12 @@ void process_begin_console_wait(struct process *proc, uint32_t buffer,
 }
 
 void process_wake_console_reader(void) {
+    uint32_t foreground = console_get_foreground();
+
     for (int i = 0; i < MAX_PROCESSES; i++) {
         if (process_table[i].state == PROCESS_BLOCKED &&
-            process_table[i].block_reason == BLOCK_CONSOLE_READ) {
+            process_table[i].block_reason == BLOCK_CONSOLE_READ &&
+            (foreground == 0 || process_table[i].pgid == foreground)) {
             scheduler_wake(&process_table[i]);
             return;
         }
