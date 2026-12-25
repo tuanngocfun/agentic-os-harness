@@ -55,7 +55,7 @@ grep -Fq 'paging_destroy_address_space(cr3_a)' kernel/kernel.c ||
   fail "current address-space selftest lacks address-space cleanup"
 echo "RED_ADDRSPACE_ORACLE_HARDENED"
 
-printf '%s\n'   '{"id":"RT-TOOLING-001","subsystem":"editor-header-resolution","severity":"medium","status":"blocked_by_blue_team","evidence_marker":"RED_TOOLING_HEADER_SHADOW_BLOCKED","patch_playbook":"harness-engineering/blue-team/PATCH_PLAYBOOKS.md#rt-tooling-001"}'   '{"id":"RT-HARNESS-002","subsystem":"address-space-test-oracle","severity":"high","status":"blocked_by_blue_team","evidence_marker":"RED_ADDRSPACE_ORACLE_HARDENED","patch_playbook":"harness-engineering/blue-team/PATCH_PLAYBOOKS.md#rt-harness-002"}'   > "$FINDINGS_LOG"
+printf '%s\n'   '{"id":"RT-TOOLING-001","subsystem":"editor-header-resolution","severity":"medium","status":"blocked_by_blue_team","evidence_marker":"RED_TOOLING_HEADER_SHADOW_BLOCKED"}'   '{"id":"RT-HARNESS-002","subsystem":"address-space-test-oracle","severity":"high","status":"blocked_by_blue_team","evidence_marker":"RED_ADDRSPACE_ORACLE_HARDENED"}'   > "$FINDINGS_LOG"
 
 [ -s "$FINDINGS_LOG" ] || fail "tooling findings were not written"
 echo "RED_TOOLING_FINDINGS_OK"

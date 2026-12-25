@@ -1,29 +1,42 @@
 # Agentic OS harness
 
-A small operating system for 32-bit x86, written in C and NASM, that boots in
-QEMU into a user-mode shell. The repository also holds the harness that keeps AI
-agents working on it honest: every claim needs a runtime test.
+A small teaching operating system for 32-bit x86, written in C and NASM. It boots
+in QEMU into a user-mode shell. It is not production software.
 
-It is a teaching system, not production software.
+## Features done
 
-## What it does
+Each feature has a test that boots the system in QEMU and checks it.
 
-- Boots from a disk image through its own two-stage loader.
-- Runs each program in ring 3 with its own address space, copy-on-write fork,
-  demand-paged heap, and a stack that grows.
-- Schedules preemptively. A program that crashes is killed; the system carries on.
-- Keeps files on a disk partition across reboots.
-- Provides a shell with pipes, redirection, background jobs, and Ctrl-C, plus
-  `ls cat echo wc rm cp hexdump ps kill sleep free uptime`.
+| Feature | Test |
+|---|---|
+| Two-stage bootloader, protected mode, shell on screen and keyboard | `make test` |
+| User-mode system: `/init`, a shell with pipes, redirection, background jobs, and Ctrl-C | `make test-userland` |
+| Programs: `ls cat echo wc rm cp hexdump ps kill sleep free uptime` | `make test-userland` |
+| Files on disk that survive a clean reboot; a damaged disk is left untouched | `make test-userland` |
+| A crashing program is killed and the system carries on | `make test-userland` |
+| Stack that grows on demand, up to 64 KiB | `make test-userland` |
+| System calls, with bad numbers and pointers refused | `make test-syscall`, `test-syscall-negative`, `test-syscall-file` |
+| Kernel exception reports | `make test-exception` and its `-div0`, `-gpf`, `-pagefault` variants |
+| Timer, preemptive scheduling, priorities | `make test-timer`, `test-timer-preemption`, `test-scheduler`, `test-scheduler-safety` |
+| Paging and a separate address space per process | `make test-paging`, `test-address-space`, `test-usermode` |
+| Copy-on-write fork, demand-paged heap, stack guard | `make test-vm` |
+| Memory detection, frame allocator, kernel heap | `make test-memory`, `test-e820-frame`, `test-allocator` |
+| fork, exec with arguments, wait, exit, per-process files | `make test-process-lifecycle`, `test-exec-args`, `test-process-fd`, `test-process-syscall` |
+| waitpid, basic signals, blocking pipes | `make test-ipc` |
+| ELF loader, ramdisk, SimpleFS filesystem | `make test-elf-loader`, `test-ramdisk`, `test-vfs` |
+| Rescue shell inside the kernel, used when user mode cannot start | `make test-shell-io` |
+| 22 known attacks and faults blocked | `make test-red-team`, `test-red-team-tooling`, `test-userland` |
 
-It has no networking, graphics, multiprocessor support, swap, users, or file
-permissions. The filesystem is flat and holds at most 32 files in 2 MB, with no
-journal.
+## Not done
+
+Networking, graphics, more than one CPU, swap, users and file permissions, full
+POSIX signals, and `select`/`poll`. The filesystem is flat, holds at most 32
+files in 2 MB, and can lose recent writes if power is cut.
 
 ## Try it
 
 You need `i686-elf-gcc` 13.2.0, NASM, GNU Make, Python 3, and
-`qemu-system-i386`. `.oss-scanner/Dockerfile` builds all of them from source.
+`qemu-system-i386`. `.oss-scanner/Dockerfile` installs or builds all of them.
 
 ```bash
 export TOOLCHAIN_PATH=/path/to/cross/bin:/path/to/qemu/bin
@@ -35,16 +48,14 @@ make run           # shell in a QEMU window
 Type `help` for the commands and `poweroff` to leave. `make all` creates a new
 disk whenever something changed, so files you made in the guest are lost then.
 
-## Tests
-
 The tests require QEMU 4.2.1 and check its firmware files:
 
 ```bash
 export QEMU_BIOS_DIR=/path/to/qemu/share/qemu
-make test             # boots, and the shell answers
-make test-userland    # end to end: shell, files, reboot, crashes, damaged disk
-make test-deep        # every subsystem on its own
-make test-red-team    # replays known attacks
+make test test-userland     # quick
+make test-deep              # every feature on its own
+make test-static-analysis   # compiler warnings and cppcheck
+make test-meta-loop         # known attacks, and claims match the tests
 ```
 
 ## Layout
@@ -56,10 +67,24 @@ make test-red-team    # replays known attacks
 | `user/` | Programs, and the library they link against in `user/lib/` |
 | `tools/simplefs.py` | Makes and inspects filesystem images on the host |
 | `scripts/` | Tests |
-| `harness-engineering/` | Rules, evidence, and claim status for agents |
-| `.oss-scanner/` | Build image and threat model for Anthropic's OSS Scanner |
+| `harness-engineering/` | Claim status (`harness_profile.yaml`) and the scripts that check it |
+| `.oss-scanner/` | Build image and settings for Anthropic's OSS Scanner |
 
-The kernel log goes to COM1 and the user's console to COM2. User programs can
-never write to COM1, so tests can trust what appears there.
+On disk, the kernel starts at sector 33 and the filesystem at sector 2048. The
+kernel log goes to COM1 and the user's console to COM2.
 
-See [SECURITY.md](SECURITY.md) to report a vulnerability.
+## Rules for changes
+
+- Say a feature works only when a runtime test proves it, and update
+  `harness_profile.yaml` with it.
+- User programs must never be able to write to COM1. Tests trust what is there.
+- Build with `i686-elf-gcc`, not the host `gcc`. There is no libc in the kernel.
+- Run QEMU as a normal user, and never give it host disks or devices.
+- Work on a branch and stage files by name. Do not commit build output, force-push,
+  or delete files without the owner's agreement.
+
+## Security
+
+Email tuanngocfun@gmail.com with the commit, steps to reproduce, and the COM1
+output, rather than opening a public issue. Only `main` is maintained. What
+counts as a vulnerability is defined in `.oss-scanner/threat_model.md`.

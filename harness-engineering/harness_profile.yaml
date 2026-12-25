@@ -180,7 +180,7 @@ pending_deep_gates: []
 routes:
   harness_only:
     allowed_paths:
-      - "AGENTS.md"
+      - "README.md"
       - "harness-engineering/"
       - "scripts/*test*.sh"
     required_gates:
@@ -305,7 +305,4 @@ forbidden_next_breadth:
   - "marketing_docs_claiming_advanced_core_complete"
 
 source_authority:
-  - "harness-engineering/13-agent-routing-and-risk/README.md"
-  - "harness-engineering/14-meta-loop/README.md"
-  - "harness-engineering/06-validation/README.md"
-  - "harness-engineering/11-reference/README.md"
+  - "README.md"
