@@ -35,6 +35,8 @@ static uint8_t simplefs_sector_used[SIMPLEFS_MAX_TRACKED_SECTORS / 8];
 
 static int simplefs_read_entry(uint32_t index, struct simplefs_dir_entry *entry);
 static int simplefs_write_superblock(void);
+static int simplefs_find_entry(const char *name, uint32_t *index_out,
+                               struct simplefs_dir_entry *entry_out);
 
 static uint32_t simplefs_min_u32(uint32_t a, uint32_t b) {
     return a < b ? a : b;
@@ -109,7 +111,15 @@ static void simplefs_mark_run_free(uint32_t start, uint32_t count) {
     }
 }
 
-/* Directory entries come from disk, so nothing in them can be trusted yet. */
+static int simplefs_name_is_dots(const char *name) {
+    return strcmp(name, ".") == 0 || strcmp(name, "..") == 0;
+}
+
+/*
+ * Directory entries come from disk, so nothing in them can be trusted yet.
+ * tools/simplefs.py applies the same rules; scripts/simplefs_test.py compares
+ * the two.
+ */
 static int simplefs_entry_valid(const struct simplefs_dir_entry *entry) {
     uint32_t length = 0;
 
@@ -120,6 +130,7 @@ static int simplefs_entry_valid(const struct simplefs_dir_entry *entry) {
         length++;
     }
     return length > 0 && length < SIMPLEFS_NAME_MAX &&
+           !simplefs_name_is_dots(entry->name) &&
            simplefs_sectors_for_bytes(entry->size_bytes) <=
                entry->allocated_sectors;
 }
@@ -127,6 +138,7 @@ static int simplefs_entry_valid(const struct simplefs_dir_entry *entry) {
 static int simplefs_rebuild_allocation_map(void) {
     struct simplefs_dir_entry entry;
     uint32_t high_water = SIMPLEFS_DATA_START;
+    uint32_t first;
 
     simplefs_bitmap_clear_all();
     for (uint32_t i = 0; i < SIMPLEFS_DATA_START; i++) {
@@ -142,6 +154,11 @@ static int simplefs_rebuild_allocation_map(void) {
             continue;
         }
         if (!simplefs_entry_valid(&entry)) {
+            return VFS_EIO;
+        }
+        /* The first match must be this entry, or its name is a repeat. */
+        status = simplefs_find_entry(entry.name, &first, NULL);
+        if (status != VFS_SUCCESS || first != i) {
             return VFS_EIO;
         }
         if (entry.allocated_sectors == 0) {
@@ -193,13 +210,8 @@ static int simplefs_normalize_path(const char *path, char *name_out) {
         len++;
     }
 
-    if ((len == 1 && name_out[0] == '.') ||
-        (len == 2 && name_out[0] == '.' && name_out[1] == '.')) {
-        return VFS_EINVAL;
-    }
-
     name_out[len] = '\0';
-    return VFS_SUCCESS;
+    return simplefs_name_is_dots(name_out) ? VFS_EINVAL : VFS_SUCCESS;
 }
 
 static int simplefs_write_superblock(void) {
@@ -331,7 +343,11 @@ static int simplefs_allocate_sectors(uint32_t count, uint32_t *start_out) {
             if (start + count > simplefs_sb.next_free_sector) {
                 simplefs_sb.next_free_sector = start + count;
             }
-            return simplefs_write_superblock();
+            status = simplefs_write_superblock();
+            if (status != VFS_SUCCESS) {
+                simplefs_mark_run_free(start, count);
+            }
+            return status;
         }
 
         start += run;
@@ -487,6 +503,7 @@ int simplefs_format(struct block_device *dev) {
 int simplefs_mount(struct block_device *dev) {
     uint8_t sector[SECTOR_SIZE];
 
+    simplefs_mounted = 0;
     if (simplefs_validate_dev(dev) != VFS_SUCCESS) {
         return VFS_EINVAL;
     }
@@ -557,7 +574,9 @@ int simplefs_open(const char *path, uint32_t flags, struct simplefs_file_info *o
     } else if (status != VFS_SUCCESS) {
         return status;
     } else if (flags & VFS_O_TRUNC) {
-        simplefs_mark_run_free(entry.start_sector, entry.allocated_sectors);
+        uint32_t old_start = entry.start_sector;
+        uint32_t old_count = entry.allocated_sectors;
+
         entry.start_sector = 0;
         entry.size_bytes = 0;
         entry.allocated_sectors = 0;
@@ -565,6 +584,8 @@ int simplefs_open(const char *path, uint32_t flags, struct simplefs_file_info *o
         if (status != VFS_SUCCESS) {
             return status;
         }
+        /* Only now does the directory no longer point at these sectors. */
+        simplefs_mark_run_free(old_start, old_count);
     }
 
     if (out) {

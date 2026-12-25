@@ -7,7 +7,14 @@
     simplefs.py check  IMAGE [--lba N]
 
 --lba is the first sector of the filesystem, for reading it out of a whole
-disk image. The layout must match kernel/simplefs.c.
+disk image. The filesystem must reach the end of the image, as it does on ours.
+
+The layout and the rules in load() must match kernel/simplefs.c. All numbers are
+32-bit little endian.
+
+    sector 0      superblock, see SUPERBLOCK below
+    sectors 1-4   32 directory entries of 64 bytes, see ENTRY below
+    sectors 5-    file data; each file is one unbroken run of sectors
 """
 import argparse
 import struct
@@ -23,7 +30,10 @@ MAX_FILES = 32
 NAME_MAX = 32
 DATA_START = DIR_START + DIR_SECTORS
 MAX_SECTORS = 4096
+# magic, version, sector size, total sectors, directory start, directory sectors,
+# data start, next free sector (a hint), maximum number of files
 SUPERBLOCK = struct.Struct("<9I")
+# used, name (NUL-terminated), first sector, size in bytes, allocated sectors, flags
 ENTRY = struct.Struct("<I32sIIII12x")
 
 
@@ -33,6 +43,11 @@ class SimpleFSError(Exception):
 
 def sectors_for(size):
     return (size + SECTOR - 1) // SECTOR
+
+
+def valid_name(name):
+    return (0 < len(name) < NAME_MAX and b"/" not in name and
+            name not in (b".", b".."))
 
 
 def create(image, sectors, files):
@@ -46,7 +61,7 @@ def create(image, sectors, files):
     seen = set()
     for index, path in enumerate(files):
         name = path.name.encode("ascii")
-        if len(name) >= NAME_MAX or name in seen:
+        if not valid_name(name) or name in seen:
             raise SimpleFSError(f"bad or repeated file name: {path.name}")
         seen.add(name)
         data = path.read_bytes()
@@ -65,15 +80,17 @@ def create(image, sectors, files):
 def load(image, lba):
     """Return {name: bytes}, raising SimpleFSError on any inconsistency."""
     disk = image.read_bytes()[lba * SECTOR:]
-    if len(disk) < DATA_START * SECTOR:
-        raise SimpleFSError("image is too short")
+    if not DATA_START < len(disk) // SECTOR <= MAX_SECTORS:
+        raise SimpleFSError("image has an unsupported size")
     fields = SUPERBLOCK.unpack_from(disk, 0)
     total = fields[3]
     expected = (MAGIC, VERSION, SECTOR, total, DIR_START, DIR_SECTORS, DATA_START)
     if fields[:7] != expected or fields[8] != MAX_FILES:
         raise SimpleFSError("bad superblock")
-    if total * SECTOR > len(disk):
-        raise SimpleFSError("filesystem extends past the image")
+    if total * SECTOR != len(disk):
+        raise SimpleFSError("filesystem and image differ in size")
+    if not DATA_START <= fields[7] <= total:
+        raise SimpleFSError("bad free sector hint")
 
     files = {}
     used = {}
@@ -82,8 +99,10 @@ def load(image, lba):
             disk, DIR_START * SECTOR + index * ENTRY.size)
         if not flag:
             continue
-        name = raw.split(b"\0", 1)[0].decode("ascii", "replace")
-        if not name or b"\0" not in raw or name in files:
+        raw_name = raw.split(b"\0", 1)[0]
+        # Latin-1 maps each byte to one character, so names stay distinct.
+        name = raw_name.decode("latin-1")
+        if not valid_name(raw_name) or name in files:
             raise SimpleFSError(f"bad or repeated name in slot {index}")
         if sectors_for(size) > count:
             raise SimpleFSError(f"{name}: size exceeds its allocation")
