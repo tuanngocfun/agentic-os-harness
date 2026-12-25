@@ -2,7 +2,7 @@
 
 ## Project Overview
 x86 bare metal teaching operating system written in C and x86 assembly (NASM syntax).
-Runs on QEMU i386 emulator. Has QEMU-validated stage-2 boot, shell `help`, syscall ABI, ring-3 syscall negative paths, exception panic, paging, cooperative scheduler, timer preemption, scheduler priority/fairness safety proof, E820 memory-map detection, physical frame allocator lifecycle, heap allocator, ring-3 user-mode, per-process address-space switching, VFS-backed file syscalls, ELF loading, true fork parent/child return, blocking wait with zombie reap, exit scheduling, exec image replacement, per-process descriptor ownership, argv/envp exec startup, COW/demand/guard VM evidence, waitpid options, minimal signal delivery, blocking pipes, and shell `echo ok` gates. These are evidence-scoped proofs, not a complete operating system claim. Current security posture is red/blue regression: `make test-red-team` attempts known attacks, proves current blue controls block them, and writes `build/red-team/findings.jsonl`.
+Runs on QEMU i386 emulator. Has QEMU-validated stage-2 boot, shell `help`, syscall ABI, ring-3 syscall negative paths, exception panic, paging, cooperative scheduler, timer preemption, scheduler priority/fairness safety proof, E820 memory-map detection, physical frame allocator lifecycle, heap allocator, ring-3 user-mode, per-process address-space switching, VFS-backed file syscalls, ELF loading, true fork parent/child return, blocking wait with zombie reap, exit scheduling, exec image replacement, per-process descriptor ownership, argv/envp exec startup, COW/demand/guard VM evidence, waitpid options, minimal signal delivery, blocking pipes, and shell `echo ok` gates. The default image starts `/init` and a ring-3 shell from a persistent disk partition; `make test-userland` proves that system end to end. These are evidence-scoped proofs, not a production claim. Current security posture is red/blue regression: `make test-red-team` attempts known attacks, proves current blue controls block them, and writes `build/red-team/findings.jsonl`.
 Before advanced core work, read `harness-engineering/harness_profile.yaml` and `harness-engineering/13-agent-routing-and-risk/README.md`.
 
 ## Tech Stack
@@ -24,7 +24,10 @@ Before advanced core work, read `harness-engineering/harness_profile.yaml` and `
 │   ├── kernel.c           # kernel_main()
 │   ├── idt.c              # Interrupt Descriptor Table + PIC remap
 │   ├── keyboard.c         # PS/2 keyboard driver
-│   ├── shell.c            # Basic command shell
+│   ├── shell.c            # Kernel rescue shell, used when user mode cannot start
+│   ├── userland.c         # Mounts the root filesystem, starts /init and the idle task
+│   ├── console.c          # User console on VGA/keyboard and COM2
+│   ├── ata.c, partition.c # Polled ATA disk and the SimpleFS partition
 │   ├── string.c           # freestanding memcpy/memset/memmove/memcmp/strcmp
 │   ├── vga.c              # VGA text mode driver
 │   └── serial.c           # COM1 serial driver for automated testing
@@ -41,6 +44,9 @@ Before advanced core work, read `harness-engineering/harness_profile.yaml` and `
 ├── scripts/
 │   ├── boot_test.sh       # Automated QEMU boot marker test with evidence logging
 │   └── shell_test.sh      # QEMU monitor + VGA text validation for shell commands
+├── user/                  # Ring-3 programs; user/lib is the library they link against
+├── tools/simplefs.py      # Creates and inspects filesystem images on the host
+├── .oss-scanner/          # Build image, threat model, and guidelines for OSS Scanner
 ├── linker.ld              # Kernel linked at 0x1000
 ├── Makefile
 └── AGENTS.md
@@ -58,6 +64,7 @@ make all
 make run
 make run-serial
 make test       # boot marker test + shell runtime test
+make test-userland  # whole user-mode system, reboot persistence, damaged disk
 make clean
 ```
 
@@ -74,7 +81,9 @@ make clean
 - Feature status is evidence-scoped: `make test` proves boot, COM1 markers, keyboard IRQ input, shell dispatch, VGA output, and `help` rendering.
 - `make test-deep` adds syscall ABI, ring-3 syscall negative-path validation, VFS-backed ring-3 file syscall evidence, ELF loader-prep evidence, process syscall + VFS-backed ELF entry transfer, fork parent/child return, blocking wait/exit/zombie reap, copied-address-space isolation, exec image replacement, argv/envp startup, per-process descriptor ownership, waitpid WNOHANG/specific-child/status/negative-path evidence, minimal SIGTERM/SIGKILL/SIGCHLD-pending signal behavior, blocking pipe create/read/write/EOF/broken-write evidence, structured exceptions, paging map/unmap/write/unmap-fault evidence, explicit cooperative scheduler context execution, timer-driven preemption evidence, E820-backed usable-memory detection, physical frame allocation/free/reuse/exhaustion evidence, heap allocator behavior, ring-3 user-mode transition with user/supervisor page fault, per-process CR3/address-space isolation evidence, timer ticks, scheduler priority/fairness safety evidence, ramdisk block-device evidence, kernel VFS + flat SimpleFS evidence, COW/demand/guard VM evidence, and `echo ok` shell I/O.
 - `make test-red-team` and `make test-blue-team` are separate from `make test-deep`; they are guest-only adversarial regression gates, not production security passes.
-- Still not proven: swap, automatic stack growth, full POSIX signal handlers/masks, nonblocking pipe mode, select/poll, production-grade virtual memory, SMP-safe scheduling, persistent storage, networking, or graphics.
+- Still not proven: swap, full POSIX signal handlers/masks, nonblocking pipe mode, select/poll, production-grade virtual memory, SMP-safe scheduling, crash-consistent storage, users and permissions, networking, or graphics.
+- Disk layout: kernel at LBA 33, SimpleFS root partition at LBA 2048 (4096 sectors). `make all` recreates the image, so guest files do not survive a rebuild. Selftest builds use the ramdisk instead.
+- COM1 carries kernel evidence only. User output goes to VGA and COM2 and must never reach COM1.
 - Current next work order: continue guest-only red/blue fuzzing and lifecycle stress gates without broadening into networking, graphics, or untested shell breadth.
 
 ## Memory Map
@@ -104,8 +113,8 @@ make clean
 - KHÔNG dùng `-serial mon:stdio` as automated evidence channel
 - KHÔNG chạy QEMU bằng root
 - KHÔNG passthrough host disks/devices vào QEMU boot tests
-- KHÔNG claim full POSIX signals, nonblocking pipes, select/poll, networking, graphics, persistent storage, or extra shell breadth without targeted runtime tests and updated `harness_profile.yaml` claim status
-- KHÔNG claim full memory protection, full userland syscall coverage, production-grade frame/heap management, persistent storage, networking, or graphics without targeted runtime tests and updated claim status
+- KHÔNG claim full POSIX signals, nonblocking pipes, select/poll, networking, graphics, crash-consistent storage, or extra shell breadth without targeted runtime tests and updated `harness_profile.yaml` claim status
+- KHÔNG claim full memory protection, full userland syscall coverage, production-grade frame/heap management, crash-consistent storage, networking, or graphics without targeted runtime tests and updated claim status
 
 ## Available Skills
 - `write-bootloader` — Viết/sửa flat boot sector 512 bytes

@@ -53,3 +53,5 @@ VM defense evidence additionally includes:
 - `RED_VM_FAULT_ROLLBACK_BLOCKED`
 
 The functional VM proof is separate: `QEMU_BIOS_DIR=/tmp/qemu-test-bios make test-vm`.
+
+The user-mode probes (`RT-USER-*`, `RT-FS-003`) run in `make test-userland`, because they need the default image and its disk.

@@ -3,17 +3,19 @@ profile_name: "mimo-v2.5pro-os-harness-profile"
 project_phase: "boot_to_shell_proven_stage2_preemptive_memory_ramdisk_vfs_simplefs_file_syscalls_elf_loader_process_lifecycle_per_process_fds_marker_trust_exec_args_red_blue_qemu_evidence_cow_demand_guard_vm"
 source_of_truth: true
 status_last_verified: "2026-06-21"
+userland_last_verified: "2026-12-25"
 
 scope_limits:
   broad_safety_proven: false
   production_ready: false
   unproven:
     - "swap"
-    - "automatic_stack_growth"
     - "full_posix_signal_handlers_and_masks"
     - "pipe_nonblocking_select_poll"
     - "smp_safe_scheduling"
-    - "persistent_storage"
+    - "crash_consistent_storage"
+    - "users_and_file_permissions"
+    - "graphics"
     - "networking"
     - "broad_adversarial_security"
 
@@ -68,6 +70,10 @@ security_posture:
     - "RT-VM-002"
     - "RT-VM-003"
     - "RT-VM-004"
+    - "RT-USER-001"
+    - "RT-USER-002"
+    - "RT-USER-003"
+    - "RT-FS-003"
 
 boot_profile:
   loader: "stage2_lba_loader"
@@ -116,6 +122,10 @@ claim_status:
   block_device: "claimable_with_ramdisk_runtime_test"
   filesystem: "claimable_with_vfs_simplefs_runtime_test"
   elf_loader: "claimable_with_vfs_elf_loader_prep_test"
+  userland: "claimable_with_userland_end_to_end_test"
+  console: "claimable_with_userland_end_to_end_test"
+  persistent_storage: "claimable_across_clean_reboot_with_userland_end_to_end_test"
+  stack_growth: "claimable_up_to_64_kib_with_userland_end_to_end_test"
   networking: "not_started"
 
 fast_gates:
@@ -157,6 +167,7 @@ deep_gates:
   - "ramdisk_block_device_runtime_test"
   - "vfs_simplefs_runtime_test"
   - "shell_command_io_stable_test"
+  - "make test-userland"
 
 adversarial_gates:
   - "make test-red-team"
@@ -187,6 +198,21 @@ routes:
       - "make test"
       - "sector_count_check"
       - "early_qemu_exit_check"
+  userland:
+    allowed_paths:
+      - "user/"
+      - "tools/simplefs.py"
+      - "kernel/userland.c"
+      - "kernel/console.c"
+      - "kernel/ata.c"
+      - "kernel/partition.c"
+      - "kernel/power.c"
+      - "scripts/userland_test.sh"
+      - "scripts/userland_driver.py"
+    required_gates:
+      - "make test"
+      - "make test-userland"
+      - "make test-static-analysis"
   shell_runtime:
     allowed_paths:
       - "kernel/shell.c"

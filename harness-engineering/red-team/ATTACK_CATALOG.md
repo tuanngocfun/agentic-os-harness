@@ -180,3 +180,43 @@ The probe presents a ring-3 non-present write fault in the permanent stack-guard
 - Finding log ID: `RT-VM-004`
 
 Deterministic allocation failure is injected into COW split and demand-zero paths. Both faults must preserve the old mapping/refcount state, create no partial mapping, and leave free-frame accounting unchanged.
+
+## RT-USER-001: Ring-3 CPU Exceptions Panic The Kernel
+
+- Subsystem: idt, isr
+- Severity: high
+- Attack/defense gate: `make test-userland`
+- Evidence: `[PASS] crash <mode> stays in one process`
+- Finding log ID: `RT-USER-001`
+
+Only page faults from ring 3 were contained. Dividing by zero, an illegal or privileged instruction, single-stepping, or an FPU instruction in a user program stopped the whole kernel. The probe runs `/crash` in 13 modes and requires that only that process dies.
+
+## RT-USER-002: Interrupt Entry Trusts User Segments And Flags
+
+- Subsystem: isr
+- Severity: high
+- Attack/defense gate: `make test-userland`
+- Evidence: `[PASS] crash segments stays in one process`
+- Finding log ID: `RT-USER-002`
+
+The keyboard interrupt ran with the segment registers of the program it interrupted, and no entry path cleared the direction flag. A program that loads null segments and spins would make the next key press fault inside the kernel. The probe does that while keys are injected.
+
+## RT-USER-003: Blocking System Call With Interrupts Off
+
+- Subsystem: syscall, console
+- Severity: medium
+- Attack/defense gate: `make test-userland`
+- Evidence: `ok   key poll does not hang` from `/usertests`
+- Finding log ID: `RT-USER-003`
+
+`SYS_GETCHAR` waited for a key with interrupts disabled, so the key could never arrive and the machine hung. The probe polls with an empty input queue.
+
+## RT-FS-003: Untrusted On-Disk Metadata
+
+- Subsystem: SimpleFS, partition
+- Severity: high
+- Attack/defense gate: `make test-userland`
+- Evidence: `[PASS] damaged filesystem is left untouched`
+- Finding log ID: `RT-FS-003`
+
+SimpleFS trusted names, sizes, and extents read from disk, which became attacker-controlled once the root filesystem moved to a real disk. The probe damages the superblock and requires a rescue shell and an unchanged disk.

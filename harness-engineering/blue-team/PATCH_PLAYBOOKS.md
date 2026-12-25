@@ -285,3 +285,35 @@ Implemented control:
 Verification gate:
 - `make test-vm` proves clone, COW, and demand OOM rollback.
 - `make test-red-team` replays COW and demand rollback attacks.
+
+## RT-USER-001
+
+Implemented control:
+- Every exception vector has a stub, and a fault from ring 3 terminates only the current process with a matching signal.
+
+Verification gate:
+- `make test-userland`
+
+## RT-USER-002
+
+Implemented control:
+- Every kernel entry reloads the data segments and executes `cld` before any C code runs.
+
+Verification gate:
+- `make test-userland`
+
+## RT-USER-003
+
+Implemented control:
+- `SYS_GETCHAR` returns at once when no key is waiting; reads that must wait block the process, not the kernel.
+
+Verification gate:
+- `make test-userland`
+
+## RT-FS-003
+
+Implemented control:
+- Mount validates the superblock and every directory entry against the partition, and a filesystem that fails is never written.
+
+Verification gate:
+- `make test-userland`

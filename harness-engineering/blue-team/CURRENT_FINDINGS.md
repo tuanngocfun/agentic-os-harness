@@ -197,3 +197,47 @@ Status: blocked by current blue control; keep the guard-bypass probe active.
 - Verification gate: `make test-vm` plus `make test-red-team`
 
 Status: blocked by current blue control; keep deterministic failure injection active.
+
+## RT-USER-001
+
+- Impact: any ring-3 program can halt the machine with one instruction.
+- Origin: found by reading the kernel while adding user mode; the original failure was not replayed.
+- Attack/defense gate: `make test-userland`
+- Expected evidence: `[PASS] crash <mode> stays in one process`
+- Blue control: every exception vector has a stub, and a fault from ring 3 terminates only the current process with a matching signal.
+- Verification gate: `make test-userland`
+
+Status: blocked by current blue control; keep regression probe active.
+
+## RT-USER-002
+
+- Impact: a ring-3 program can make a later hardware interrupt fault in ring 0, or make kernel string copies run backwards.
+- Origin: found by reading the kernel while adding user mode; the original failure was not replayed.
+- Attack/defense gate: `make test-userland`
+- Expected evidence: `[PASS] crash segments stays in one process`
+- Blue control: every kernel entry reloads the data segments and executes `cld` before any C code runs.
+- Verification gate: `make test-userland`
+
+Status: blocked by current blue control; keep regression probe active.
+
+## RT-USER-003
+
+- Impact: any ring-3 program can hang the machine with one system call.
+- Origin: found by reading the kernel while adding user mode; the original failure was not replayed.
+- Attack/defense gate: `make test-userland`
+- Expected evidence: `ok   key poll does not hang` from `/usertests`
+- Blue control: `SYS_GETCHAR` returns at once when no key is waiting; reads that must wait block the process, not the kernel.
+- Verification gate: `make test-userland`
+
+Status: blocked by current blue control; keep regression probe active.
+
+## RT-FS-003
+
+- Impact: a crafted or damaged disk image can drive reads and writes outside a file's own sectors.
+- Origin: found by reading the kernel while adding user mode; the original failure was not replayed.
+- Attack/defense gate: `make test-userland`
+- Expected evidence: `[PASS] damaged filesystem is left untouched`
+- Blue control: mount validates the superblock and every directory entry against the partition, and a filesystem that fails is never written.
+- Verification gate: `make test-userland`
+
+Status: blocked by current blue control; keep regression probe active.

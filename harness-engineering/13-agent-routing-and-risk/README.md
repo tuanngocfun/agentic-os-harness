@@ -22,16 +22,17 @@ Proven now:
 - Paging selftest proves map/unmap, permission-bit bookkeeping, CR0.WP-backed supervisor write fault, unmap+invlpg fault evidence, and user/supervisor enforcement through the ring-3 page-fault gate. Address-space selftest proves distinct CR3 values and isolated physical frames behind the same virtual address.
 - Syscall negative-path selftest proves ring-3 valid syscall execution and controlled errors for invalid syscall numbers, kernel-space pointers, and unmapped user pointers.
 - Memory selftest proves E820-backed usable-memory detection for the configured 512 MiB QEMU run. E820/frame selftest proves E820 map handoff and physical frame allocation/free/reuse/exhaustion. Allocator selftest proves fixed-heap `kmalloc`/`kfree` allocation, reuse, free/coalescing accounting, and exhaustion.
+- Userland gate proves the default image end to end: `/init`, a ring-3 shell, disk files across a clean reboot, stack growth to 64 KiB, containment of 13 kinds of ring-3 fault, and an untouched damaged disk.
 - User-mode selftest proves a ring-3 transition and controlled user/supervisor page fault. It does not prove full userland.
 - VFS and SimpleFS selftests prove a volatile root-only flat filesystem on ramdisk. File syscall selftest proves VFS-backed ring-3 open/read/write/close/stat. ELF loader prep selftest proves VFS-backed ELF32/i386 header validation, PT_LOAD materialization into user-mapped pages, BSS zero-fill, and negative paths. Process syscall selftest proves ring-3 `getpid`, dynamic `brk`, and VFS-backed exec entry. Process lifecycle selftest proves true fork parent/child return, private copied memory, blocking wait, child exit status, zombie reap, and exec image replacement. `make test-exec-args` proves bounded argc/argv/envp copy-in, transactional failure rollback, a 16-byte-aligned initial stack, and ring-3 content validation. `make test-ipc` proves WNOHANG/specific-child `waitpid`, POSIX-like status encoding for exit and SIGTERM termination, waitpid negative paths, minimal SIGTERM/SIGKILL/SIGCHLD-pending signal behavior, and blocking pipe create/read/write/EOF/broken-write behavior.
 - Red/blue adversarial gate proves the current known attack catalog is blocked, including marker forgery, retired-token reuse, namespace crossing, one-shot replay, test-only syscall marker abuse, exec residual mapping and fd leaks, failed exec cleanup, process-destroy and fork-failure cleanup, SimpleFS exhaustion/namespace abuse, preemptive-yield mixing, and overlapping ELF segment rejection. This corrects the security posture without claiming broad hardening.
 
 Not proven:
-- Production-grade virtual memory with swap, automatic stack growth, or broad memory-safety assurance.
+- Production-grade virtual memory with swap or broad memory-safety assurance.
 - Full userland syscall ABI coverage beyond the proven syscall set and negative paths.
-- Full POSIX signal handlers/masks, nonblocking pipe mode, select/poll, swap, automatic stack growth, or SMP-safe lifecycle behavior.
+- Full POSIX signal handlers/masks, nonblocking pipe mode, select/poll, swap, or SMP-safe lifecycle behavior.
 - SMP-safe scheduling or production-grade synchronization.
-- Persistent storage, networking, graphics, dynamic linking, and production-grade userland.
+- Crash-consistent storage, users and permissions, networking, graphics, dynamic linking, and production-grade userland.
 - Broad adversarial hardening beyond the currently blocked red-team catalog.
 
 ## Loop Traps Diagnosed
@@ -58,7 +59,8 @@ Fix pattern: keep normal boot/shell gates fast and stable; run risky subsystem p
 | Scope | Rating | Why |
 |---|---:|---|
 | Boot-to-shell teaching milestone | 80% | Build, boot markers, keyboard IRQ, shell dispatch, and VGA runtime proof pass. |
-| Credible protected OS core | 84% | GDT/IDT, timer preemption, syscall negative paths, process lifecycle, per-process descriptors, waitpid options, minimal signals, blocking pipes, paging faults/isolation, E820/frame lifecycle, allocator behavior, VFS, and ELF entry have targeted gates, but full POSIX signals, nonblocking pipes, select/poll, swap, automatic stack growth, SMP safety, persistent storage, and full userland remain unproven. |
+| Credible protected OS core | 84% | GDT/IDT, timer preemption, syscall negative paths, process lifecycle, per-process descriptors, waitpid options, minimal signals, blocking pipes, paging faults/isolation, E820/frame lifecycle, allocator behavior, VFS, and ELF entry have targeted gates, but full POSIX signals, nonblocking pipes, select/poll, swap, and SMP safety remain unproven. |
+| User-mode system | n/a | `make test-userland` proves init, a ring-3 shell with pipes and jobs, files that survive a clean reboot, per-process fault containment, and fallback on a damaged disk. Crash consistency and permissions do not exist. |
 | Blended current project promise | 82% | Real stage-one implementation plus several stage-two proofs; remaining risk is deeper Unix-like process semantics and hardening, not storage or ELF-entry plumbing. |
 
 ## Routing Matrix
@@ -74,7 +76,8 @@ Fix pattern: keep normal boot/shell gates fast and stable; run risky subsystem p
 | `scheduler_queue` | Process creation, ready queue, scheduler tick/current-process APIs | Test proves deterministic queue rotation across two process records | Preemptive scheduling or isolation |
 | `scheduler_truth` | PIT timer, scheduler, process, context switch asm/TSS | `make test-scheduler` proves cooperative context execution; `make test-timer-preemption` proves IRQ0-driven execution of two non-yielding tasks; `make test-scheduler-safety` proves current priority/fairness/critical-section markers | Process isolation or SMP-grade scheduling beyond the tested path |
 | `paging_semantics` | Page tables, allocator for page tables, permissions, invalidation | Map/unmap, writable access, CR0.WP write fault, unmap+invlpg fault evidence, user/supervisor page fault, CR3 switching, same-VA/different-frame isolation, and no selftest flag leakage into default boot | Complete memory protection or frame lifecycle correctness |
-| `virtual_memory` | Frame references, COW clone/faults, lazy heap, fixed stack guard, user-fault process exit | `make test-vm` plus lifecycle, paging, process, exec, and red-team regressions | Swap, automatic stack growth, broad memory safety, or SMP correctness |
+| `virtual_memory` | Frame references, COW clone/faults, lazy heap, fixed stack guard, user-fault process exit | `make test-vm` plus lifecycle, paging, process, exec, and red-team regressions | Swap, broad memory safety, or SMP correctness |
+| `userland` | `user/`, `kernel/userland.c`, console, ATA, partition, `tools/simplefs.py` | `make test`, `make test-userland`, `make test-static-analysis` | POSIX compatibility, crash-consistent storage, or permissions |
 | `memory_detection` | BIOS E820 detection, memory summaries, targeted memory/frame tests | `make test-memory` proves the configured QEMU usable-memory marker; `make test-e820-frame` proves E820 handoff and frame lifecycle; `make test-allocator` proves fixed-heap behavior | Production-grade heap growth or full VM memory-zone policy |
 | `user_mode` | GDT/TSS selectors, user-mode entry, syscall/exception boundary | `make test-usermode` proves ring-3 transition and supervisor-page fault from user mode; address-space isolation is separately proven by `make test-address-space` | Userland ABI completeness or syscall negative-path coverage |
 | `syscall_negative` | syscall validation, page-aware user pointer checks, ring-3 syscall harness | `make test-syscall-negative` proves invalid numbers, kernel pointers, unmapped user pointers, and valid ring-3 syscall marker path | Complete POSIX-style syscall ABI or resource-limit policy |
