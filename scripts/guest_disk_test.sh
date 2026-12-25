@@ -47,6 +47,7 @@ launch() {
   SERIAL_LOG="$BUILD_DIR/serial.guest_disk.log"
   QEMU_LOG="$BUILD_DIR/qemu.guest_disk.log"
   qemu_runtime_begin || exit 1
+  echo none > "$work/booted"
   BOOT_DISK="$disk" BOOT_HASH="$work/booted" \
     REAL_QEMU="$QEMU_RUNTIME_QEMU_PATH" \
     timeout 120 python3 "$SCRIPTS/userland_driver.py" "$scenario" \
@@ -55,10 +56,10 @@ launch() {
   cat "$QEMU_LOG" >&2
   # The machine booted $disk, not the template that the preflight checked.
   QEMU_RUNTIME_BOOTED_SHA="$(cut -d ' ' -f 1 "$work/booted")"
-  [ "$QEMU_RUNTIME_BOOTED_SHA" = "$expected" ] ||
-    fail "$scenario booted a disk that differs from $2"
   OS_IMG="$disk" qemu_runtime_verify "$status" interactive ||
     fail "$scenario failed"
+  [ "$QEMU_RUNTIME_BOOTED_SHA" = "$expected" ] ||
+    fail "$scenario booted a disk that differs from $2"
   tail -n 1 "$QEMU_RUNTIME_EVIDENCE_LOG" | grep -Fq \
     "\"os_image\":\"$disk\",\"os_image_sha256\":\"$(sha256sum < "$disk" |
       cut -d ' ' -f 1)\",\"booted_image_sha256\":\"$expected\"" ||
