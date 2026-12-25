@@ -13,7 +13,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 WORKDIR /tmp/toolchain
 RUN set -eu; \
-    curl -fsSLO https://ftp.gnu.org/gnu/binutils/binutils-2.41.tar.xz; \
+    curl -fsSLO --retry 5 --retry-all-errors https://ftp.gnu.org/gnu/binutils/binutils-2.41.tar.xz; \
     echo "ae9a5789e23459e59606e6714723f2d3ffc31c03174191ef0d015bdf06007450  binutils-2.41.tar.xz" | sha256sum -c -; \
     tar -xf binutils-2.41.tar.xz; mkdir b-binutils; cd b-binutils; \
     ../binutils-2.41/configure --target=i686-elf --prefix=/opt/cross \
@@ -22,7 +22,7 @@ RUN set -eu; \
     make -j"$(nproc)"; make install; \
     rm -rf /tmp/toolchain/*
 RUN set -eu; export PATH="/opt/cross/bin:$PATH"; \
-    curl -fsSLO https://ftp.gnu.org/gnu/gcc/gcc-13.2.0/gcc-13.2.0.tar.xz; \
+    curl -fsSLO --retry 5 --retry-all-errors https://ftp.gnu.org/gnu/gcc/gcc-13.2.0/gcc-13.2.0.tar.xz; \
     echo "e275e76442a6067341a27f04c5c6b83d8613144004c0413528863dc6b5c743da  gcc-13.2.0.tar.xz" | sha256sum -c -; \
     tar -xf gcc-13.2.0.tar.xz; mkdir b-gcc; cd b-gcc; \
     ../gcc-13.2.0/configure --target=i686-elf --prefix=/opt/cross \
@@ -33,7 +33,7 @@ RUN set -eu; export PATH="/opt/cross/bin:$PATH"; \
 # ROMS is emptied because modern binutils cannot build the option ROM sources;
 # the prebuilt firmware in the archive is what the tests check and use.
 RUN set -eu; \
-    curl -fsSLO https://download.qemu.org/qemu-4.2.1.tar.xz; \
+    curl -fsSLO --retry 5 --retry-all-errors https://download.qemu.org/qemu-4.2.1.tar.xz; \
     echo "7e331163b72e7bcf63bd35cb85cba87b48d12fab3f264b94c23f7d3991094207  qemu-4.2.1.tar.xz" | sha256sum -c -; \
     tar -xf qemu-4.2.1.tar.xz; mkdir b-qemu; cd b-qemu; \
     ../qemu-4.2.1/configure --prefix=/opt/qemu --target-list=i386-softmmu \
