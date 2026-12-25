@@ -107,12 +107,62 @@ static int op_unlink(void) {
     return simplefs_unlink("/old");
 }
 
-static int holds_old_data(const char *path) {
-    uint8_t buffer[sizeof(old_data)];
+/* Starts and ends inside a sector and replaces three whole ones between. */
+#define OVERWRITE_START 300u
+#define OVERWRITE_SIZE 2000u
+/* Starts inside the old data and ends well past it. */
+#define ACROSS_START 1100u
 
-    return simplefs_read(path, 0, buffer, sizeof(buffer)) ==
-               (int)sizeof(buffer) &&
-           memcmp(buffer, old_data, sizeof(buffer)) == 0;
+static int op_overwrite(void) {
+    return simplefs_write("/old", OVERWRITE_START, new_data, OVERWRITE_SIZE);
+}
+
+static int op_overwrite_grow(void) {
+    return simplefs_write("/old", ACROSS_START, new_data, sizeof(new_data));
+}
+
+static int op_overwrite_moving(void) {
+    return simplefs_write("/blocked", ACROSS_START, new_data,
+                          sizeof(new_data));
+}
+
+struct operation {
+    const char *name;
+    int (*run)(void);
+    /* Bytes of "/old" that a failure may leave replaced, sector by sector. */
+    uint32_t start;
+    uint32_t end;
+};
+
+static const char *const files[] = {"/old", "/blocked", "/wall"};
+
+/*
+ * Each file has its old size and contents, except that every sector's share of
+ * the range being replaced may be wholly new instead.
+ */
+static int file_is_intact(const char *path, const struct operation *op) {
+    uint8_t buffer[sizeof(old_data) + 1];
+    uint32_t start = strcmp(path, "/old") == 0 ? op->start : 0;
+    uint32_t end = strcmp(path, "/old") == 0 ? op->end : 0;
+    uint32_t next;
+
+    if (simplefs_read(path, 0, buffer, sizeof(buffer)) !=
+            (int)sizeof(old_data) ||
+        memcmp(buffer, old_data, start) != 0 ||
+        memcmp(buffer + end, old_data + end, sizeof(old_data) - end) != 0) {
+        return 0;
+    }
+    for (; start < end; start = next) {
+        next = (start / SECTOR_SIZE + 1) * SECTOR_SIZE;
+        if (next > end) {
+            next = end;
+        }
+        if (memcmp(buffer + start, old_data + start, next - start) != 0 &&
+            memcmp(buffer + start, new_data, next - start) != 0) {
+            return 0;
+        }
+    }
+    return 1;
 }
 
 static void die(const char *name, uint32_t fault, const char *what) {
@@ -129,9 +179,9 @@ static void require(int condition, const char *name, uint32_t fault,
 }
 
 /* Returns 0 once the operation finishes before reaching the failing write. */
-static int try_fault(const char *name, int (*operation)(void), uint32_t fault,
+static int try_fault(const struct operation *op, uint32_t fault,
                      const char *image) {
-    static const char *const files[] = {"/old", "/blocked", "/wall"};
+    const char *name = op->name;
     struct simplefs_file_info info;
     uint32_t total;
     uint32_t free_live;
@@ -158,16 +208,19 @@ static int try_fault(const char *name, int (*operation)(void), uint32_t fault,
 
     writes = 0;
     fail_at = fault;
-    failed = operation() < 0;
+    failed = op->run() < 0;
     if (writes <= fault) {
         require(!failed, name, fault, "failed without a fault");
         return 0;
     }
-    fail_at = NO_FAULT;
     require(failed, name, fault, "lost write was reported as success");
+    if (fail_forever) {
+        require(op->run() < 0, name, fault, "second try did not fail");
+    }
+    fail_at = NO_FAULT;
 
     for (int i = 0; i < 3; i++) {
-        require(holds_old_data(files[i]), name, fault, "file was damaged");
+        require(file_is_intact(files[i], op), name, fault, "file was damaged");
     }
 
     /* Reuse whatever is considered free; it must not belong to a file. */
@@ -177,7 +230,7 @@ static int try_fault(const char *name, int (*operation)(void), uint32_t fault,
                     (int)sizeof(new_data),
             name, fault, "cannot write afterwards");
     for (int i = 0; i < 3; i++) {
-        require(holds_old_data(files[i]), name, fault,
+        require(file_is_intact(files[i], op), name, fault,
                 "file was overwritten afterwards");
     }
     require(simplefs_unlink("/probe") == VFS_SUCCESS, name, fault, "unlink");
@@ -189,20 +242,26 @@ static int try_fault(const char *name, int (*operation)(void), uint32_t fault,
     require(free_live == free_mounted, name, fault, "sectors were leaked");
     for (int i = 0; i < 3; i++) {
         require(simplefs_stat(files[i], &info) == VFS_SUCCESS &&
-                    info.size == sizeof(old_data) && holds_old_data(files[i]),
+                    info.size == sizeof(old_data) &&
+                    file_is_intact(files[i], op),
                 name, fault, "file changed after mounting again");
     }
+    require(op->run() >= 0, name, fault, "cannot be repeated afterwards");
     return 1;
 }
 
 static int run_faults(const char *image) {
-    static const struct {
-        const char *name;
-        int (*run)(void);
-    } operations[] = {
-        {"truncate", op_truncate},       {"create", op_create},
-        {"grow in place", op_grow},      {"grow by moving", op_grow_moving},
-        {"unlink", op_unlink},
+    static const struct operation operations[] = {
+        {"truncate", op_truncate, 0, 0},
+        {"create", op_create, 0, 0},
+        {"grow in place", op_grow, 0, 0},
+        {"grow by moving", op_grow_moving, 0, 0},
+        {"unlink", op_unlink, 0, 0},
+        {"overwrite", op_overwrite, OVERWRITE_START,
+         OVERWRITE_START + OVERWRITE_SIZE},
+        {"overwrite and grow", op_overwrite_grow, ACROSS_START,
+         sizeof(old_data)},
+        {"overwrite and move", op_overwrite_moving, 0, 0},
     };
     uint32_t cases = 0;
 
@@ -214,8 +273,7 @@ static int run_faults(const char *image) {
         for (fail_forever = 0; fail_forever < 2; fail_forever++) {
             uint32_t fault = 0;
 
-            while (try_fault(operations[i].name, operations[i].run, fault,
-                             image)) {
+            while (try_fault(&operations[i], fault, image)) {
                 fault++;
             }
             require(fault > 0, operations[i].name, 0, "wrote nothing");
