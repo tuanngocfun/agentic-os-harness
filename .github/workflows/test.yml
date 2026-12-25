@@ -1,0 +1,21 @@
+name: test
+
+on:
+  pull_request:
+  push:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the scanner image
+        run: docker build -f .oss-scanner/Dockerfile -t agentic-os .
+      - name: Run the tests offline
+        run: >
+          docker run --rm --network none agentic-os
+          make test test-userland test-red-team test-static-analysis
