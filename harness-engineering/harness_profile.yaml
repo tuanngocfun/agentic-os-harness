@@ -2,18 +2,20 @@ profile_version: "2026-06-21"
 profile_name: "mimo-v2.5pro-os-harness-profile"
 project_phase: "boot_to_shell_proven_stage2_preemptive_memory_ramdisk_vfs_simplefs_file_syscalls_elf_loader_process_lifecycle_per_process_fds_marker_trust_exec_args_red_blue_qemu_evidence_cow_demand_guard_vm"
 source_of_truth: true
-status_last_verified: "2026-06-21"
+status_last_verified: "2026-12-25"
+userland_last_verified: "2026-12-25"
 
 scope_limits:
   broad_safety_proven: false
   production_ready: false
   unproven:
     - "swap"
-    - "automatic_stack_growth"
     - "full_posix_signal_handlers_and_masks"
     - "pipe_nonblocking_select_poll"
     - "smp_safe_scheduling"
-    - "persistent_storage"
+    - "crash_consistent_storage"
+    - "users_and_file_permissions"
+    - "graphics"
     - "networking"
     - "broad_adversarial_security"
 
@@ -68,6 +70,10 @@ security_posture:
     - "RT-VM-002"
     - "RT-VM-003"
     - "RT-VM-004"
+    - "RT-USER-001"
+    - "RT-USER-002"
+    - "RT-USER-003"
+    - "RT-FS-003"
 
 boot_profile:
   loader: "stage2_lba_loader"
@@ -116,6 +122,11 @@ claim_status:
   block_device: "claimable_with_ramdisk_runtime_test"
   filesystem: "claimable_with_vfs_simplefs_runtime_test"
   elf_loader: "claimable_with_vfs_elf_loader_prep_test"
+  userland: "claimable_with_userland_end_to_end_test"
+  console: "claimable_with_userland_end_to_end_test"
+  persistent_storage: "claimable_across_clean_reboot_with_userland_end_to_end_test"
+  guest_disk: "claimable_with_guest_disk_test"
+  stack_growth: "claimable_up_to_64_kib_with_userland_end_to_end_test"
   networking: "not_started"
 
 fast_gates:
@@ -157,6 +168,9 @@ deep_gates:
   - "ramdisk_block_device_runtime_test"
   - "vfs_simplefs_runtime_test"
   - "shell_command_io_stable_test"
+  - "make test-userland"
+  - "make test-simplefs"
+  - "make test-guest-disk"
 
 adversarial_gates:
   - "make test-red-team"
@@ -169,6 +183,7 @@ pending_deep_gates: []
 routes:
   harness_only:
     allowed_paths:
+      - "README.md"
       - "AGENTS.md"
       - "harness-engineering/"
       - "scripts/*test*.sh"
@@ -187,6 +202,29 @@ routes:
       - "make test"
       - "sector_count_check"
       - "early_qemu_exit_check"
+  userland:
+    allowed_paths:
+      - "user/"
+      - "tools/simplefs.py"
+      - "kernel/simplefs.c"
+      - "kernel/userland.c"
+      - "kernel/console.c"
+      - "kernel/ata.c"
+      - "kernel/partition.c"
+      - "kernel/power.c"
+      - "scripts/userland_test.sh"
+      - "scripts/userland_driver.py"
+      - "scripts/guest_disk.sh"
+      - "scripts/guest_disk_test.sh"
+      - "scripts/simplefs_host.c"
+      - "scripts/simplefs_test.py"
+      - "scripts/simplefs_test.sh"
+    required_gates:
+      - "make test"
+      - "make test-userland"
+      - "make test-simplefs"
+      - "make test-guest-disk"
+      - "make test-static-analysis"
   shell_runtime:
     allowed_paths:
       - "kernel/shell.c"
@@ -222,6 +260,7 @@ routes:
       - "make test"
       - "targeted_runtime_test_for_claimed_subsystem"
       - "make test-vm"
+      - "make test-userland"
       - "panic_or_fault_evidence_for_negative_paths"
   adversarial_red_team:
     allowed_paths:
@@ -279,7 +318,4 @@ forbidden_next_breadth:
   - "marketing_docs_claiming_advanced_core_complete"
 
 source_authority:
-  - "harness-engineering/13-agent-routing-and-risk/README.md"
-  - "harness-engineering/14-meta-loop/README.md"
-  - "harness-engineering/06-validation/README.md"
-  - "harness-engineering/11-reference/README.md"
+  - "README.md"

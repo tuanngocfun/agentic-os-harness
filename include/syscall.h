@@ -8,6 +8,13 @@ uint32_t syscall_handler(uint32_t syscall_num, uint32_t arg1, uint32_t arg2, uin
                          uint32_t caller_cs, uint32_t frame_ptr);
 uint32_t syscall_dispatch(uint32_t frame_esp);
 
+struct process;
+/*
+ * Create a process running the program at `path` with only its own name as
+ * argv. Returns NULL when the program cannot be loaded.
+ */
+struct process *process_spawn_kernel(const char *path);
+
 #define SYS_PUTS    1
 #define SYS_GETCHAR 2
 #define SYS_CLEAR   3
@@ -31,7 +38,19 @@ uint32_t syscall_dispatch(uint32_t frame_esp);
 #define SYS_KILL    21
 #define SYS_SIGPENDING 22
 #define SYS_PIPE    23
-#define SYS_MAX     23
+#define SYS_DUP2    24
+#define SYS_LSEEK   25
+#define SYS_READDIR 26
+#define SYS_UNLINK  27
+#define SYS_SLEEP   28
+#define SYS_YIELD   29
+#define SYS_PROCINFO 30
+#define SYS_SYSINFO 31
+#define SYS_REBOOT  32
+#define SYS_SETPGID 33
+#define SYS_TCSETPGRP 34
+#define SYS_SYNC    35
+#define SYS_MAX     35
 
 /* waitpid options */
 #define WNOHANG     0x0001u
@@ -44,7 +63,12 @@ uint32_t syscall_dispatch(uint32_t frame_esp);
 #define WTERMSIG(status)       ((status) & 0x7F)
 
 /* Signal numbers */
+#define SIGINT    2
+#define SIGILL    4
+#define SIGTRAP   5
+#define SIGFPE    8
 #define SIGKILL   9
+#define SIGSEGV  11
 #define SIGTERM  15
 #define SIGCHLD  17
 #define NSIG     32
@@ -62,6 +86,43 @@ struct syscall_file_stat {
     uint32_t allocated_sectors;
     uint32_t flags;
 };
+
+#define SYS_NAME_MAX 32
+
+struct sys_dirent {
+    char name[SYS_NAME_MAX];
+    uint32_t size;
+};
+
+struct sys_procinfo {
+    uint32_t pid;
+    uint32_t parent_pid;
+    uint32_t pgid;
+    uint32_t state;         /* enum process_state */
+    uint32_t heap_bytes;
+    uint32_t run_count;
+    char name[SYS_NAME_MAX];
+};
+
+struct sys_sysinfo {
+    uint32_t total_frames;
+    uint32_t free_frames;
+    uint32_t uptime_ticks;  /* 100 per second */
+    uint32_t process_count;
+    uint32_t disk_sectors;
+    uint32_t disk_free_sectors;
+    uint32_t persistent;    /* 1 when the root filesystem is on a disk */
+};
+
+#define SYS_REBOOT_RESTART  1
+#define SYS_REBOOT_POWEROFF 2
+
+#define SYS_SEEK_SET 0
+#define SYS_SEEK_CUR 1
+#define SYS_SEEK_END 2
+
+/* Longest console write accepted at once; larger requests return short. */
+#define CONSOLE_WRITE_MAX 1024u
 
 // Error codes
 #define SYSCALL_SUCCESS     0
@@ -82,6 +143,7 @@ struct syscall_file_stat {
 #define SYSCALL_EPIPE       ((uint32_t)-15) // Broken pipe
 #define SYSCALL_ESRCH       ((uint32_t)-16) // No such process
 #define SYSCALL_EINTR       ((uint32_t)-17) // Interrupted by signal
+#define SYSCALL_EBUSY       ((uint32_t)-18) // Resource in use
 
 // User-space address range (0x40000000 - 0xBFFFFFFF)
 #define USER_SPACE_START    0x40000000

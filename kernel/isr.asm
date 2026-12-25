@@ -9,36 +9,126 @@ extern syscall_dispatch
 extern process_complete_context_switch
 extern exception_handler
 extern page_fault_dispatch
+extern exception_dispatch
 
-%macro ISR_NOERRCODE 1
+; Vector and error code of the exception being entered. Exceptions arrive with
+; interrupts off and the kernel does not nest them, so one slot is enough.
+section .bss
+exception_vector: resd 1
+exception_error:  resd 1
+
+section .text
+
+; Accessed through SS because ring 3 may have loaded a null selector into DS,
+; while SS always holds the kernel's own flat segment after a ring change.
+%macro EXCEPTION_NOERRCODE 1
 global isr_stub_%1
 isr_stub_%1:
-    pusha
-    push dword 0
-    push dword %1
-    call exception_handler
-    add esp, 8
-    popa
-    iretd
+    mov dword [ss:exception_error], 0
+    mov dword [ss:exception_vector], %1
+    jmp exception_common
 %endmacro
 
-%macro ISR_ERRCODE 1
+%macro EXCEPTION_ERRCODE 1
 global isr_stub_%1
 isr_stub_%1:
+    pop dword [ss:exception_error]
+    mov dword [ss:exception_vector], %1
+    jmp exception_common
+%endmacro
+
+; Build the canonical struct interrupt_frame and load kernel segments.
+%macro SAVE_FRAME 0
+    sub esp, 4
+    mov word [esp], ds
+    mov word [esp + 2], 0
+    sub esp, 4
+    mov word [esp], es
+    mov word [esp + 2], 0
+    sub esp, 4
+    mov word [esp], fs
+    mov word [esp + 2], 0
+    sub esp, 4
+    mov word [esp], gs
+    mov word [esp + 2], 0
     pusha
-    mov eax, [esp + 32]
+
+    cld
+    mov ax, 0x10
+    mov ds, ax
+    mov es, ax
+    mov fs, ax
+    mov gs, ax
+%endmacro
+
+%macro RESTORE_FRAME 0
+    popa
     push eax
-    push dword %1
-    call exception_handler
-    add esp, 8
-    popa
-    add esp, 4
+
+    mov ax, [esp + 4]
+    mov gs, ax
+    mov ax, [esp + 8]
+    mov fs, ax
+    mov ax, [esp + 12]
+    mov es, ax
+    mov ax, [esp + 16]
+    mov ds, ax
+
+    pop eax
+    add esp, 16
     iretd
 %endmacro
 
-ISR_NOERRCODE 0
-ISR_NOERRCODE 6
-ISR_ERRCODE 13
+EXCEPTION_NOERRCODE 0
+EXCEPTION_NOERRCODE 1
+EXCEPTION_NOERRCODE 3
+EXCEPTION_NOERRCODE 4
+EXCEPTION_NOERRCODE 5
+EXCEPTION_NOERRCODE 6
+EXCEPTION_NOERRCODE 7
+EXCEPTION_ERRCODE   10
+EXCEPTION_ERRCODE   11
+EXCEPTION_ERRCODE   12
+EXCEPTION_ERRCODE   13
+EXCEPTION_NOERRCODE 16
+EXCEPTION_ERRCODE   17
+EXCEPTION_NOERRCODE 19
+
+exception_common:
+    SAVE_FRAME
+
+    mov edx, esp
+    push dword [exception_error]
+    push dword [exception_vector]
+    push edx
+    call exception_dispatch
+    add esp, 12
+
+    test eax, eax
+    jz .no_runnable_process
+    mov esp, eax
+    call process_complete_context_switch
+    RESTORE_FRAME
+
+.no_runnable_process:
+    cli
+.halt:
+    hlt
+    jmp .halt
+
+; Vectors left at zero are either reserved, NMI/double fault (not recoverable
+; without a separate stack), or handled by a dedicated stub (page fault).
+section .rodata
+global exception_stub_table
+exception_stub_table:
+    dd isr_stub_0, isr_stub_1, 0, isr_stub_3
+    dd isr_stub_4, isr_stub_5, isr_stub_6, isr_stub_7
+    dd 0, 0, isr_stub_10, isr_stub_11
+    dd isr_stub_12, isr_stub_13, 0, 0
+    dd isr_stub_16, isr_stub_17, 0, isr_stub_19
+    times 12 dd 0
+
+section .text
 
 global isr_stub_14
 isr_stub_14:
@@ -72,6 +162,7 @@ isr_stub_14:
     mov [esp + 64], edx
 
 .frame_ready:
+    cld
     mov ebp, eax
     mov ax, 0x10
     mov ds, ax
@@ -128,6 +219,7 @@ isr_stub_32:
     mov word [esp + 2], 0
     pusha
 
+    cld
     mov ax, 0x10
     mov ds, ax
     mov es, ax
@@ -161,13 +253,12 @@ isr_stub_32:
 
 global isr_stub_33
 isr_stub_33:
-    pusha
+    SAVE_FRAME
     call keyboard_handler
     push dword 33
     call isr_handler
     add esp, 4
-    popa
-    iretd
+    RESTORE_FRAME
 
 global isr_stub_128
 isr_stub_128:
@@ -185,6 +276,7 @@ isr_stub_128:
     mov word [esp + 2], 0
     pusha
 
+    cld
     mov ax, 0x10
     mov ds, ax
     mov es, ax

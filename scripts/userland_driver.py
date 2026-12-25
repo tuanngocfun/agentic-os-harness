@@ -1,0 +1,514 @@
+#!/usr/bin/env python3
+"""Drive the user-mode system over COM2 while COM1 records kernel evidence.
+
+Usage: userland_driver.py SCENARIO QEMU IMAGE KERNEL_LOG MONITOR_SOCKET
+"""
+
+import os
+import re
+import select
+import signal
+import socket
+import subprocess
+import sys
+import time
+
+PROMPT = b"\n> "
+# A new shell, up to its first prompt.
+BANNER = b"for commands.\r\n> "
+MAX_PROCESSES = 16
+
+
+class Failure(Exception):
+    pass
+
+
+class Machine:
+    def __init__(self, command, kernel_log, monitor_path):
+        self.kernel_log = kernel_log
+        self.process = subprocess.Popen(
+            command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0,
+            start_new_session=True)
+        self.monitor_path = monitor_path
+        self.monitor = None
+        self.unread = b""
+
+    def read_until(self, wanted, timeout):
+        """Return the output up to `wanted`; the rest stays for the next call."""
+        data = self.unread
+        end = time.monotonic() + timeout
+        while wanted not in data:
+            left = end - time.monotonic()
+            if left <= 0:
+                raise Failure(f"timed out waiting for {wanted!r}; got "
+                              f"{data[-600:].decode(errors='replace')!r}")
+            if select.select([self.process.stdout], [], [], left)[0]:
+                chunk = self.process.stdout.read(4096)
+                if not chunk:
+                    raise Failure("QEMU closed the console early: "
+                                  f"{data[-600:].decode(errors='replace')!r}")
+                data += chunk
+        end_of_match = data.index(wanted) + len(wanted)
+        self.unread = data[end_of_match:]
+        data = data[:end_of_match]
+        return data.decode(errors="replace").replace("\r", "")
+
+    def send(self, data):
+        self.process.stdin.write(data)
+
+    def run(self, command, timeout=20):
+        """Run one command and return its output without echo and prompt."""
+        self.send(command.encode() + b"\r")
+        text = self.read_until(PROMPT, timeout)
+        head, _, body = text.partition("\n")
+        if head != command:
+            raise Failure(f"sent {command!r} but the console echoed {head!r}")
+        return body[: -len("> ")]
+
+    def press(self, *keys):
+        if self.monitor is None:
+            self.monitor = socket.socket(socket.AF_UNIX)
+            self.monitor.settimeout(5)
+            self.monitor.connect(self.monitor_path)
+        for key in keys:
+            self.monitor.sendall(f"sendkey {key} 1\n".encode())
+            time.sleep(0.05)
+
+    def kernel_text(self):
+        with open(self.kernel_log, encoding="utf-8", errors="replace") as log:
+            return log.read().replace("\r", "")
+
+    def wait_marker(self, marker, timeout=15):
+        end = time.monotonic() + timeout
+        while marker not in self.kernel_text().splitlines():
+            if time.monotonic() > end or self.process.poll() is not None:
+                raise Failure(f"COM1 never showed {marker}: "
+                              f"{self.kernel_text()[-400:]!r}")
+            time.sleep(0.05)
+
+    def wait_exit(self, timeout=15):
+        try:
+            return self.process.wait(timeout)
+        except subprocess.TimeoutExpired as error:
+            raise Failure("the machine did not power off") from error
+
+    def close(self):
+        """End the whole group: `make run-serial` has QEMU as a child."""
+        try:
+            os.killpg(self.process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        self.process.wait()
+
+
+def qemu_command(qemu, image, kernel_log, monitor_path):
+    return [qemu, "-L", os.environ["QEMU_BIOS_DIR"],
+            "-drive", f"file={image},format=raw", "-m", "512M",
+            "-serial", f"file:{kernel_log}", "-serial", "stdio",
+            "-monitor", f"unix:{monitor_path},server,nowait",
+            "-nic", "none", "-display", "none", "-no-reboot"]
+
+
+def make_command(qemu, image, kernel_log, _):
+    """The launch the README tells users to type."""
+    return ["make", "--no-print-directory", "run-serial", f"QEMU={qemu}",
+            f"DISK={image}", f"KERNEL_LOG={kernel_log}"]
+
+
+def expect(name, condition, detail=""):
+    if not condition:
+        raise Failure(f"{name}: {detail!r}")
+    print(f"[PASS] {name}", flush=True)
+
+
+def expect_equal(name, actual, wanted):
+    expect(name, actual == wanted, f"got {actual!r}, wanted {wanted!r}")
+
+
+def free_values(machine):
+    text = machine.run("free")
+    return [int(value) for value in re.findall(r"(\d+) KB free", text)]
+
+
+def boot(machine):
+    text = machine.read_until(BANNER, 20)
+    expect("user shell starts", "Shell ready." in text, text)
+
+
+def power_off(machine):
+    machine.send(b"poweroff\r")
+    expect_equal("poweroff ends QEMU cleanly", machine.wait_exit(), 0)
+
+
+def scenario_main(machine):
+    boot(machine)
+    machine.wait_marker("SHELL_READY")
+    log = machine.kernel_text()
+    for marker in ("ROOT_DISK_OK", "USERLAND_START", "SHELL_READY"):
+        expect(f"COM1 has {marker}", marker in log.splitlines(), log)
+
+    expect("help", "Available commands:" in machine.run("help"))
+    listing = machine.run("ls")
+    expect("ls shows programs", " sh\n" in listing and " init\n" in listing,
+           listing)
+    expect_equal("echo", machine.run("echo hello world"), "hello world\n")
+    expect("unknown command is reported",
+           "no-such-program" in machine.run("no-such-program"))
+
+    machine.run("echo one > notes.txt")
+    machine.run("echo two >> notes.txt")
+    expect_equal("redirection", machine.run("cat notes.txt"), "one\ntwo\n")
+    expect_equal("input redirection", machine.run("cat < notes.txt"),
+                 "one\ntwo\n")
+    expect_equal("pipe", machine.run("cat notes.txt | wc"), "2 2 8\n")
+    expect_equal("three-stage pipe",
+                 machine.run("cat notes.txt | cat | wc"), "2 2 8\n")
+    machine.run("cp notes.txt kept.txt")
+    machine.run("rm notes.txt")
+    listing = machine.run("ls")
+    expect("cp and rm", "kept.txt" in listing and "notes.txt" not in listing,
+           listing)
+
+    machine.send(b"echo mistakex\x7f\r")
+    text = machine.read_until(PROMPT, 10)
+    expect("backspace edits the line", "\nmistake\n" in text, text)
+
+    before = free_values(machine)
+    machine.run("sleep 60000 &")
+    listing = machine.run("ps")
+    match = re.search(r"^\s*(\d+) .* sleep$", listing, re.M)
+    expect("background job is listed", match, listing)
+    machine.run(f"kill {match.group(1)}")
+    machine.run("echo reap")
+    listing = machine.run("ps")
+    expect("killed job is gone", " sleep\n" not in listing, listing)
+
+    machine.send(b"sleep 60000\r")
+    machine.read_until(b"\n", 5)
+    time.sleep(0.5)
+    machine.send(b"\x03")
+    machine.read_until(PROMPT, 5)
+    expect_equal("Ctrl-C stops the foreground job only",
+                 machine.run("echo alive"), "alive\n")
+
+    expect_equal("built-in command in a pipe",
+                 machine.run("help | wc").split()[0], "7")
+    machine.run("version > version.txt")
+    expect("built-in command redirected",
+           "OS v" in machine.run("cat version.txt"))
+    machine.run("rm version.txt")
+
+    check_shell_restart(machine)
+    check_terminal_handover(machine)
+    check_shell_input(machine)
+    check_failed_launches(machine)
+    check_failed_copy(machine)
+    expect("wc refuses files it would ignore",
+           "usage" in machine.run("wc kept.txt readme.txt"))
+
+    text = machine.run("usertests", 90)
+    expect("usertests", "usertests: all passed" in text and "FAIL" not in text,
+           "\n".join(line for line in text.splitlines()
+                     if not line.startswith("ok ")))
+
+    for mode, signal_number in CRASHES:  # RT-USER-001
+        text = machine.run(f"crash {mode}")
+        expect(f"crash {mode} stays in one process",
+               f"(signal {signal_number})" in text, text)
+
+    # RT-USER-002: the keyboard interrupt must not trust the segment registers of the
+    # program it interrupts, so type while such a program is running.
+    machine.send(b"crash segments\r")
+    machine.press("a", "b", "backspace", "backspace")
+    machine.read_until(PROMPT, 15)
+    machine.send(b"\x03")
+    machine.read_until(b"> ", 5)
+
+    machine.press("e", "c", "h", "o", "spc", "shift-k", "ret")
+    text = machine.read_until(PROMPT, 10)
+    expect("PS/2 keyboard reaches the shell", "\nK\n" in text, text)
+
+    expect_equal("no memory or disk leak", free_values(machine), before)
+
+    machine.run("echo KERNEL_PANIC")
+    machine.run("echo FORGED_MARKER")
+    log = machine.kernel_text()
+    expect("programs cannot write to COM1", "FORGED" not in log, log[-400:])
+    expect("no kernel panic", "PANIC" not in log, log[-400:])
+    power_off(machine)
+
+
+def restart_shell(machine, how, keys):
+    machine.send(keys)
+    machine.read_until(BANNER, 10)
+    expect_equal(f"new shell works after {how}",
+                 machine.run("echo still here | cat"), "still here\n")
+
+
+def check_shell_restart(machine):
+    for _ in range(2):
+        restart_shell(machine, "exit", b"exit\r")
+        restart_shell(machine, "Ctrl-D", b"\x04")
+    machine.run("sleep 60000 &")
+    restart_shell(machine, "exit with a job left behind", b"exit\r")
+    match = re.search(r"^\s*(\d+) .* sleep$", machine.run("ps"), re.M)
+    expect("the job kept running", match)
+    machine.run(f"kill {match.group(1)}")
+
+    # The shell dies while its foreground job is reading from the terminal. The
+    # job must not stay behind and take the new shell's input.
+    shell = re.search(r"^\s*(\d+) .* sh$", machine.run("ps"), re.M).group(1)
+    restart_shell(machine, "being killed", f"cat | kill {shell}\r".encode())
+    listing = machine.run("ps")
+    expect("its foreground job is gone", " cat\n" not in listing, listing)
+    machine.send(b"\x03")
+    machine.read_until(PROMPT, 5)
+    expect_equal("Ctrl-C at the prompt keeps the new shell",
+                 machine.run("echo alive"), "alive\n")
+
+
+def check_terminal_handover(machine):
+    """Readers get their input on a busy CPU.
+
+    This cannot prove that a job owns the terminal before it reads: without the
+    shell's gate the job loses that race too rarely to show up here.
+    """
+    for _ in range(3):
+        machine.run("crash segments &")
+    for number in range(20):
+        machine.send(b"cat\r")
+        machine.read_until(b"cat\r\n", 10)
+        machine.send(b"line\r")
+        machine.read_until(b"line\r\nline\r\n", 10)
+        machine.send(b"\x04")
+        machine.read_until(b"> ", 10)
+    print("[PASS] 20 foreground readers got their input under load",
+          flush=True)
+    end = time.monotonic() + 60
+    while " crash\n" in machine.run("ps"):
+        if time.monotonic() > end:
+            raise Failure("background jobs did not finish")
+        time.sleep(0.2)
+
+
+def check_shell_input(machine):
+    # Ctrl-D hands over the line so far. Ctrl-C must still cancel all of it.
+    # The space makes the name complete whatever is added to the line.
+    machine.run("echo precious > victim")
+    machine.send(b"rm victim ")
+    machine.read_until(b"rm victim ", 5)
+    machine.send(b"\x04")
+    time.sleep(0.2)
+    machine.send(b"\x03")
+    machine.read_until(PROMPT, 5)
+    expect_equal("Ctrl-C after Ctrl-D cancels the command",
+                 machine.run("cat victim"), "precious\n")
+    machine.run("rm victim")
+
+    command = "echo " + "x" * 250
+    machine.send(command.encode() + b"\r")
+    text = machine.read_until(PROMPT, 10)
+    machine.send(b"echo next\r")
+    text += machine.read_until(b"\nnext\r\n> ", 10)
+    expect("the longest line is read whole",
+           text.endswith("x\n> echo next\nnext\n> "), text[-60:])
+
+    machine.run("echo echo one > script.txt")
+    machine.run("echo wc >> script.txt")
+    machine.run("echo for wc >> script.txt")
+    for command in ("sh < script.txt", "cat script.txt | sh"):
+        machine.send(command.encode() + b"\r")
+        text = machine.read_until(b"> 1 2 7\r\n> \r\n> ", 10)
+        expect(f"{command!r} runs line by line", "> one\n" in text, text)
+    machine.run("rm script.txt")
+
+    # A second shell does not own the terminal, but its jobs can still use it.
+    machine.send(b"sh\r")
+    machine.read_until(BANNER, 10)
+    machine.send(b"cat\r")
+    machine.read_until(b"cat\r\n", 5)
+    machine.send(b"line\r")
+    machine.read_until(b"line\r\nline\r\n", 5)
+    machine.send(b"\x04")
+    machine.read_until(b"> ", 5)
+    machine.send(b"sleep 60000\r")
+    machine.read_until(b"\n", 5)
+    time.sleep(0.5)
+    machine.send(b"\x03")
+    machine.read_until(PROMPT, 5)
+    listing = machine.run("ps")
+    expect("Ctrl-C ends a second shell with its job",
+           " sleep\n" not in listing and listing.count(" sh\n") == 1, listing)
+
+
+def processes(machine):
+    """Every process but the ps that lists them: (pid, name)."""
+    found = re.findall(r"^\s*(\d+) .* (\S+)$", machine.run("ps"), re.M)
+    return [(pid, name) for pid, name in found if name != "ps"]
+
+
+def end_sleepers(machine):
+    pids = [pid for pid, name in processes(machine) if name == "sleep"]
+    for i in range(0, len(pids), 10):
+        machine.run("kill " + " ".join(pids[i:i + 10]))
+    machine.run("echo reap")
+
+
+def check_failed_launches(machine):
+    """A job that cannot start must cost the shell nothing."""
+    clean = "3 descriptors, 6 pipes\n"
+    expect_equal("nothing leaked so far", machine.run("leaks"), clean)
+
+    # Hold 7 of the kernel's 8 pipes, so that only the gate pipe fits.
+    machine.run("sleep 60000 | sleep 60000 | sleep 60000 | sleep 60000 | "
+                "sleep 60000 | sleep 60000 &")
+    machine.run("sleep 60000 | sleep 60000 | sleep 60000 &")
+    for _ in range(10):
+        text = machine.run("echo x | cat")
+        if text != "sh: pipe: too many open files\n":
+            raise Failure(f"launch without pipes: {text!r}")
+        expect_equal("a launch without pipes leaks nothing",
+                     machine.run("leaks"), "3 descriptors, 1 pipes\n")
+    machine.run("sleep 60000 | sleep 60000 &")
+    expect_equal("commands still start when every pipe is taken",
+                 machine.run("leaks"), "3 descriptors, 0 pipes\n")
+    end_sleepers(machine)
+    expect_equal("all pipes are back", machine.run("leaks"), clean)
+    expect_equal("a later pipeline works", machine.run("echo x | cat | wc"),
+                 "1 1 2\n")
+
+    # Leave one free process slot: the second stage cannot start, and the
+    # first would sleep on.
+    for _ in range(MAX_PROCESSES - 1 - len(processes(machine))):
+        machine.run("sleep 60000 &")
+    before = processes(machine)
+    for command in ("sleep 60000 | cat", "cat | cat", "sleep 60000 | cat &"):
+        text = machine.run(command)
+        expect_equal(f"{command!r} ends when it cannot fork", text,
+                     "sh: fork: out of memory\n")
+        expect_equal("no stage is left behind", processes(machine), before)
+    machine.run("sleep 3 &")
+    for _ in range(10):
+        text = machine.run("echo x | cat")
+        if text != "sh: fork: out of memory\n":
+            raise Failure(f"launch without a process slot: {text!r}")
+    time.sleep(3.5)
+    machine.run("")
+    expect_equal("a launch without a process slot leaks nothing",
+                 machine.run("leaks"), clean)
+    end_sleepers(machine)
+    expect_equal("a reader gets the terminal afterwards",
+                 machine.run("echo x | cat"), "x\n")
+
+
+def check_failed_copy(machine):
+    machine.run("cat" + " usertests" * 14 + " > part.tmp", 60)
+    machine.run("cat" + " part.tmp" * 10 + " > big.tmp", 60)
+    before = free_values(machine)
+    text = machine.run("cp big.tmp copy.tmp", 60)
+    expect("cp reports a full disk", "no space left" in text, text)
+    expect("cp leaves no partial copy", "copy.tmp" not in machine.run("ls"))
+    expect_equal("cp gives the space back", free_values(machine), before)
+    machine.run("rm part.tmp big.tmp")
+
+
+def scenario_second_boot(machine):
+    boot(machine)
+    expect_equal("file survives a reboot", machine.run("cat kept.txt"),
+                 "one\ntwo\n")
+    machine.run("echo from the guest > guest.txt")
+    power_off(machine)
+
+
+def scenario_write_error(machine):
+    """The last directory entries and the end of /sh cannot be written."""
+    boot(machine)
+    before = free_values(machine)
+    readme = machine.run("cat readme.txt")
+    for command in ("echo x > new.txt", "echo x > readme.txt",
+                    "rm readme.txt", "echo x >> sh"):
+        text = machine.run(command)
+        expect(f"{command!r} reports the error", "input/output error" in text,
+               text)
+    expect_equal("the file is unchanged", machine.run("cat readme.txt"),
+                 readme)
+    expect("the failed file does not exist",
+           "new.txt" not in machine.run("ls"))
+    expect_equal("no space was lost", free_values(machine), before)
+    power_off(machine)
+
+
+def scenario_read_error(machine):
+    """From the first sync on, readme.txt and the last entries are unreadable."""
+    boot(machine)
+    machine.run("echo old > copy.txt")
+    machine.run("sync")
+    for command in ("ls", "cat readme.txt", "wc readme.txt",
+                    "hexdump readme.txt", "cp readme.txt copy.txt"):
+        text = machine.run(command)
+        expect(f"{command!r} reports the error", "input/output error" in text,
+               text)
+    expect_equal("cp keeps the target when it cannot read the source",
+                 machine.run("cat copy.txt"), "old\n")
+    power_off(machine)
+
+
+def scenario_first_launch(machine):
+    boot(machine)
+    machine.run("echo keep me > mine.txt")
+    power_off(machine)
+
+
+def scenario_next_launch(machine):
+    boot(machine)
+    expect_equal("the guest's file is still there",
+                 machine.run("cat mine.txt"), "keep me\n")
+    power_off(machine)
+
+
+def scenario_damaged(machine):
+    machine.wait_marker("SHELL_READY")
+    log = machine.kernel_text().splitlines()
+    for marker in ("ROOT_DISK_DAMAGED", "ROOT_RAMDISK",
+                   "USERLAND_UNAVAILABLE"):
+        expect(f"COM1 has {marker}", marker in log, log)
+    machine.press("a")
+    machine.monitor.sendall(b"quit\n")
+    expect_equal("QEMU ends cleanly", machine.wait_exit(), 0)
+
+
+CRASHES = [
+    ("divide", 8), ("opcode", 4), ("privileged", 11), ("port", 11),
+    ("breakpoint", 5), ("step", 5), ("fpu", 8), ("kernel-read", 11),
+    ("kernel-write", 11), ("code-write", 11), ("null", 11), ("stack", 11),
+    ("segments", 4),
+]
+
+SCENARIOS = {
+    "main": scenario_main,
+    "second-boot": scenario_second_boot,
+    "damaged": scenario_damaged,
+    "write-error": scenario_write_error,
+    "read-error": scenario_read_error,
+    "first-launch": scenario_first_launch,
+    "next-launch": scenario_next_launch,
+}
+
+
+def end_by_signal(number, _):
+    """Exit through close(). `timeout` may signal twice; do not disturb that."""
+    signal.signal(number, signal.SIG_IGN)
+    sys.exit(1)
+
+
+if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, end_by_signal)
+    launch = make_command if sys.argv[1].endswith("-launch") else qemu_command
+    guest = Machine(launch(*sys.argv[2:6]), *sys.argv[4:6])
+    try:
+        SCENARIOS[sys.argv[1]](guest)
+    except Failure as error:
+        print(f"[FAIL] {sys.argv[1]}: {error}", file=sys.stderr)
+        sys.exit(1)
+    finally:
+        guest.close()

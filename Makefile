@@ -1,6 +1,9 @@
 # Makefile for x86 bare metal OS
 
-export PATH := /home/ngocnt/opt/cross/bin:/home/ngocnt/opt/bin:$(PATH)
+# Override TOOLCHAIN_PATH when the cross tools live somewhere else.
+TOOLCHAIN_PATH ?= $(HOME)/opt/cross/bin:$(HOME)/opt/bin
+export TOOLCHAIN_PATH
+export PATH := $(TOOLCHAIN_PATH):$(PATH)
 
 CC = i686-elf-gcc
 OBJCOPY = i686-elf-objcopy
@@ -10,15 +13,33 @@ QEMU = qemu-system-i386
 BUILD_DIR = build
 BOOT_DIR = boot
 KERNEL_DIR = kernel
+USER_DIR = user
+
+# The disk `make run` boots. It lives outside build/ so that neither a build, a
+# test, nor `make clean` can touch it; scripts/guest_disk.sh enforces that.
+DISK ?= disk.img
+# Take DISK literally: were make or the shell to expand part of a name, a command
+# would act on another disk. QEMU needs commas doubled, and a full path so that a
+# colon does not look like a protocol.
+override DISK := $(value DISK)
+export DISK
+QEMU_DISK = $$(realpath -- "$$DISK" | sed 's/,/,,/g')
+KERNEL_LOG ?= $(BUILD_DIR)/kernel.log
 
 KERNEL_DEFINES ?=
+# Any *_SELFTEST build keeps its root on the ramdisk and skips userland.
+SELFTEST_FLAG = $(if $(findstring _SELFTEST,$(KERNEL_DEFINES)),-DKERNEL_SELFTEST)
 CFLAGS = -ffreestanding -fno-builtin -fno-stack-protector \
-         -fno-pic -fno-pie -Wall -Wextra -Iinclude -MMD -MP $(KERNEL_DEFINES) -c
+         -fno-pic -fno-pie -Wall -Wextra -Iinclude -MMD -MP $(KERNEL_DEFINES) $(SELFTEST_FLAG) -c
 LDFLAGS = -T linker.ld -ffreestanding -nostdlib -Wl,--build-id=none
 LIBS = -lgcc
 STAGE2_RESERVED_SECTORS = 32
 KERNEL_LBA_START = 33
-FLOPPY_SECTORS = 2880
+# Disk layout: MBR, stage 2, kernel, then the SimpleFS root partition.
+FS_PARTITION_TYPE = 0x7F
+FS_PARTITION_LBA = 2048
+FS_PARTITION_SECTORS = 4096
+IMAGE_SECTORS = $(shell echo $$(( $(FS_PARTITION_LBA) + $(FS_PARTITION_SECTORS) )))
 
 BOOT_BIN = $(BUILD_DIR)/boot.bin
 STAGE2_BIN = $(BUILD_DIR)/stage2.bin
@@ -51,13 +72,32 @@ PROCESS_OBJ = $(BUILD_DIR)/process.o
 SCHEDULER_OBJ = $(BUILD_DIR)/scheduler.o
 USERMODE_OBJ = $(BUILD_DIR)/usermode.o
 PIPE_OBJ = $(BUILD_DIR)/pipe.o
-KERNEL_OBJECTS = $(KERNEL_ENTRY_OBJ) $(ISR_OBJ) $(KERNEL_OBJ) $(VGA_OBJ) $(SERIAL_OBJ) $(STRING_OBJ) $(IDT_OBJ) $(KEYBOARD_OBJ) $(TIMER_OBJ) $(E820_OBJ) $(MEMORY_OBJ) $(FRAME_OBJ) $(ALLOCATOR_OBJ) $(RAMDISK_OBJ) $(SIMPLEFS_OBJ) $(VFS_OBJ) $(ELF_OBJ) $(GDT_OBJ) $(PAGING_OBJ) $(VM_OBJ) $(UACCESS_OBJ) $(TSS_OBJ) $(SYSCALL_OBJ) $(PROCESS_OBJ) $(SCHEDULER_OBJ) $(USERMODE_OBJ) $(PIPE_OBJ) $(SHELL_OBJ)
+ATA_OBJ = $(BUILD_DIR)/ata.o
+PARTITION_OBJ = $(BUILD_DIR)/partition.o
+CONSOLE_OBJ = $(BUILD_DIR)/console.o
+POWER_OBJ = $(BUILD_DIR)/power.o
+USERLAND_OBJ = $(BUILD_DIR)/userland.o
+KERNEL_OBJECTS = $(KERNEL_ENTRY_OBJ) $(ISR_OBJ) $(KERNEL_OBJ) $(VGA_OBJ) $(SERIAL_OBJ) $(STRING_OBJ) $(IDT_OBJ) $(KEYBOARD_OBJ) $(TIMER_OBJ) $(E820_OBJ) $(MEMORY_OBJ) $(FRAME_OBJ) $(ALLOCATOR_OBJ) $(RAMDISK_OBJ) $(SIMPLEFS_OBJ) $(VFS_OBJ) $(ELF_OBJ) $(GDT_OBJ) $(PAGING_OBJ) $(VM_OBJ) $(UACCESS_OBJ) $(TSS_OBJ) $(SYSCALL_OBJ) $(PROCESS_OBJ) $(SCHEDULER_OBJ) $(USERMODE_OBJ) $(PIPE_OBJ) $(ATA_OBJ) $(PARTITION_OBJ) $(CONSOLE_OBJ) $(POWER_OBJ) $(USERLAND_OBJ) $(SHELL_OBJ)
+
+# Every program is user/<name>.c linked with the small runtime in user/lib.
+USER_PROGRAMS = init sh ls cat echo wc rm cp hexdump ps kill sleep free uptime crash usertests leaks
+USER_BUILD = $(BUILD_DIR)/user
+USER_ELFS = $(addprefix $(USER_BUILD)/,$(USER_PROGRAMS))
+USER_LIB_OBJS = $(USER_BUILD)/crt0.o $(USER_BUILD)/ulib.o
+USER_CFLAGS = -std=gnu11 -Os -ffreestanding -fno-builtin -fno-stack-protector \
+              -fno-pic -fno-pie -mno-sse -mno-mmx -msoft-float -Wall -Wextra -Werror \
+              -Iinclude -I$(USER_DIR)/lib -MMD -MP
+ROOT_FILES = $(USER_DIR)/root/readme.txt
+FS_IMG = $(BUILD_DIR)/root.img
 KERNEL_ELF = $(BUILD_DIR)/kernel.elf
 KERNEL_BIN = $(BUILD_DIR)/kernel.bin
 KERNEL_DEFINES_STAMP = $(BUILD_DIR)/kernel_defines.stamp
 OS_IMG = $(BUILD_DIR)/os.img
 
 all: guard-paths $(OS_IMG)
+
+# A half-written file would look up to date to the next make.
+.DELETE_ON_ERROR:
 
 guard-paths:
 	@test "$(BUILD_DIR)" = "build" || { echo "ERROR: BUILD_DIR must be build"; exit 1; }
@@ -67,7 +107,7 @@ guard-paths:
 	@test "$(STAGE2_RESERVED_SECTORS)" = "32" || { echo "ERROR: STAGE2_RESERVED_SECTORS must be 32"; exit 1; }
 	@test "$(KERNEL_LBA_START)" = "33" || { echo "ERROR: KERNEL_LBA_START must be 33"; exit 1; }
 
-$(KERNEL_DEFINES_STAMP): guard-paths FORCE
+$(KERNEL_DEFINES_STAMP): FORCE | guard-paths
 	@mkdir -p $(BUILD_DIR)
 	@tmp="$(KERNEL_DEFINES_STAMP).tmp"; \
 	printf '%s\n' "$(KERNEL_DEFINES)" > "$$tmp"; \
@@ -77,17 +117,20 @@ $(KERNEL_DEFINES_STAMP): guard-paths FORCE
 		rm "$$tmp"; \
 	fi
 
-$(BOOT_CONFIG): guard-paths $(KERNEL_BIN)
+$(BOOT_CONFIG): $(KERNEL_BIN) | guard-paths
 	@mkdir -p $(BUILD_DIR)
 	@sectors=$$((($$(wc -c < $(KERNEL_BIN)) + 511) / 512)); \
 	if [ "$$sectors" -lt 1 ]; then sectors=1; fi; \
-	if [ $$(( $(KERNEL_LBA_START) + $$sectors )) -gt "$(FLOPPY_SECTORS)" ]; then \
-		echo "ERROR: image requires $$(( $(KERNEL_LBA_START) + $$sectors )) sectors; floppy image supports $(FLOPPY_SECTORS)"; \
+	if [ $$(( $(KERNEL_LBA_START) + $$sectors )) -gt "$(FS_PARTITION_LBA)" ]; then \
+		echo "ERROR: image requires $$(( $(KERNEL_LBA_START) + $$sectors )) sectors; the root partition starts at $(FS_PARTITION_LBA)"; \
 		exit 1; \
 	fi; \
 	printf 'STAGE2_LOAD_SECTORS equ %s\n' "$(STAGE2_RESERVED_SECTORS)" > $@; \
 	printf 'KERNEL_LBA_START equ %s\n' "$(KERNEL_LBA_START)" >> $@; \
-	printf 'KERNEL_SECTORS equ %s\n' "$$sectors" >> $@
+	printf 'KERNEL_SECTORS equ %s\n' "$$sectors" >> $@; \
+	printf 'FS_PARTITION_TYPE equ %s\n' "$(FS_PARTITION_TYPE)" >> $@; \
+	printf 'FS_PARTITION_LBA equ %s\n' "$(FS_PARTITION_LBA)" >> $@; \
+	printf 'FS_PARTITION_SECTORS equ %s\n' "$(FS_PARTITION_SECTORS)" >> $@
 
 $(BOOT_BIN): $(BOOT_DIR)/boot.asm $(BOOT_CONFIG)
 	@mkdir -p $(BUILD_DIR)
@@ -217,6 +260,29 @@ $(USERMODE_OBJ): $(KERNEL_DIR)/usermode.asm
 	@mkdir -p $(BUILD_DIR)
 	$(NASM) -f elf32 $< -o $@
 
+$(ATA_OBJ) $(PARTITION_OBJ) $(CONSOLE_OBJ) $(POWER_OBJ) $(USERLAND_OBJ): $(BUILD_DIR)/%.o: $(KERNEL_DIR)/%.c $(KERNEL_DEFINES_STAMP)
+	@mkdir -p $(BUILD_DIR)
+	$(CC) $(CFLAGS) $< -o $@
+
+$(USER_BUILD)/crt0.o: $(USER_DIR)/lib/crt0.asm
+	@mkdir -p $(USER_BUILD)
+	$(NASM) -f elf32 $< -o $@
+
+$(USER_BUILD)/ulib.o: $(USER_DIR)/lib/ulib.c
+	@mkdir -p $(USER_BUILD)
+	$(CC) $(USER_CFLAGS) -c $< -o $@
+
+$(USER_BUILD)/%.o: $(USER_DIR)/%.c
+	@mkdir -p $(USER_BUILD)
+	$(CC) $(USER_CFLAGS) -c $< -o $@
+
+$(USER_ELFS): $(USER_BUILD)/%: $(USER_BUILD)/%.o $(USER_LIB_OBJS) $(USER_DIR)/lib/user.ld
+	$(CC) -T $(USER_DIR)/lib/user.ld -ffreestanding -nostdlib -Wl,--build-id=none -Wl,-z,max-page-size=4096 -s \
+		$(USER_LIB_OBJS) $< -lgcc -o $@
+
+$(FS_IMG): tools/simplefs.py $(USER_ELFS) $(ROOT_FILES)
+	python3 tools/simplefs.py create --sectors $(FS_PARTITION_SECTORS) $@ $(USER_ELFS) $(ROOT_FILES)
+
 $(SHELL_OBJ): $(KERNEL_DIR)/shell.c $(KERNEL_DEFINES_STAMP)
 	@mkdir -p $(BUILD_DIR)
 	$(CC) $(CFLAGS) $< -o $@
@@ -227,21 +293,33 @@ $(KERNEL_ELF): $(KERNEL_OBJECTS) linker.ld
 $(KERNEL_BIN): $(KERNEL_ELF)
 	$(OBJCOPY) -O binary $< $@
 
-$(OS_IMG): guard-paths $(BOOT_BIN) $(STAGE2_BIN) $(KERNEL_BIN)
-	dd if=/dev/zero of="$(OS_IMG)" bs=512 count=$(FLOPPY_SECTORS) 2>/dev/null
-	dd if="$(BOOT_BIN)" of="$(OS_IMG)" bs=512 count=1 conv=notrunc 2>/dev/null
-	dd if="$(STAGE2_BIN)" of="$(OS_IMG)" bs=512 seek=1 conv=notrunc 2>/dev/null
-	dd if="$(KERNEL_BIN)" of="$(OS_IMG)" bs=512 seek=$(KERNEL_LBA_START) conv=notrunc 2>/dev/null
+# Renamed into place, so that no launch copies a half-built image and a hard link
+# to the old one keeps its contents.
+$(OS_IMG): $(BOOT_BIN) $(STAGE2_BIN) $(KERNEL_BIN) $(FS_IMG) | guard-paths
+	@set -e; tmp="$@.$$$$.tmp"; trap 'rm -f "$$tmp"' EXIT; \
+	dd if=/dev/zero of="$$tmp" bs=512 count=$(IMAGE_SECTORS) status=none; \
+	dd if="$(BOOT_BIN)" of="$$tmp" bs=512 count=1 conv=notrunc status=none; \
+	dd if="$(STAGE2_BIN)" of="$$tmp" bs=512 seek=1 conv=notrunc status=none; \
+	dd if="$(KERNEL_BIN)" of="$$tmp" bs=512 seek=$(KERNEL_LBA_START) conv=notrunc status=none; \
+	dd if="$(FS_IMG)" of="$$tmp" bs=512 seek=$(FS_PARTITION_LBA) conv=notrunc status=none; \
+	mv "$$tmp" "$@"; \
+	echo "Built $@"
 
-run: $(OS_IMG)
-	$(QEMU) -drive file=$<,format=raw -m 512M -no-reboot
+guest-disk: $(OS_IMG)
+	@bash scripts/guest_disk.sh prepare "$(OS_IMG)" "$$DISK" "$(FS_PARTITION_LBA)"
 
-run-serial: $(OS_IMG)
-	$(QEMU) -drive file=$<,format=raw -m 512M -serial mon:stdio -display none -no-reboot
+reset-disk: guard-paths
+	@bash scripts/guest_disk.sh reset "$(BUILD_DIR)" "$$DISK"
+
+run: guest-disk
+	$(QEMU) -drive file="$(QEMU_DISK)",format=raw -m 512M -no-reboot
+
+run-serial: guest-disk
+	$(QEMU) -drive file="$(QEMU_DISK)",format=raw -m 512M -serial file:"$(KERNEL_LOG)" -serial mon:stdio -display none -no-reboot
 
 test: test-boot test-shell
 
-test-deep: test-marker-surface test-syscall test-exception test-exception-div0 test-exception-gpf test-exception-pagefault test-scheduler test-paging test-memory test-usermode test-timer test-timer-preemption test-allocator test-address-space test-syscall-negative test-syscall-file test-elf-loader test-process-syscall test-process-lifecycle test-exec-args test-process-fd test-e820-frame test-ramdisk test-vfs test-scheduler-safety test-vm test-ipc test-shell-io
+test-deep: test-marker-surface test-syscall test-exception test-exception-div0 test-exception-gpf test-exception-pagefault test-scheduler test-paging test-memory test-usermode test-timer test-timer-preemption test-allocator test-address-space test-syscall-negative test-syscall-file test-elf-loader test-process-syscall test-process-lifecycle test-exec-args test-process-fd test-e820-frame test-ramdisk test-vfs test-scheduler-safety test-vm test-ipc test-shell-io test-userland test-simplefs test-guest-disk
 
 test-boot: $(OS_IMG)
 	@bash scripts/boot_test.sh
@@ -377,14 +455,26 @@ test-red-team-tooling: test-address-space
 test-meta-loop: test-red-team-tooling test-red-team
 	@bash harness-engineering/.agent/skills/regression-validation/scripts/check_harness_contract.sh
 
-test-shell-io: $(OS_IMG)
-	@bash scripts/shell_io_test.sh
+# This test covers the in-kernel rescue shell, which reports on COM1.
+test-shell-io:
+	@$(MAKE) -B all KERNEL_DEFINES=-DENABLE_RESCUE_SHELL
+	@bash scripts/shell_io_test.sh; status=$$?; $(MAKE) -B all; exit $$status
+
+test-userland: $(OS_IMG)
+	@bash scripts/userland_test.sh
+
+# Runs kernel/simplefs.c on the host, so it needs neither QEMU nor the image.
+test-simplefs:
+	@bash scripts/simplefs_test.sh
+
+test-guest-disk: $(OS_IMG)
+	@bash scripts/guest_disk_test.sh
 
 clean: guard-paths
 	rm -rf $(BUILD_DIR)
 
--include $(BUILD_DIR)/*.d
+-include $(BUILD_DIR)/*.d $(USER_BUILD)/*.d
 
 FORCE:
 
-.PHONY: all guard-paths run run-serial test test-deep test-boot test-shell test-marker-surface test-syscall test-exception test-exception-div0 test-exception-gpf test-exception-pagefault test-scheduler test-paging test-memory test-usermode test-timer test-timer-preemption test-allocator test-address-space test-syscall-negative test-syscall-file test-elf-loader test-process-syscall test-process-lifecycle test-exec-args test-process-fd test-e820-frame test-e820 test-ramdisk test-vfs test-scheduler-safety test-vm test-ipc test-red-team test-blue-team test-static-analysis test-qemu-preflight test-red-team-tooling test-meta-loop test-shell-io clean FORCE
+.PHONY: all guard-paths guest-disk reset-disk run run-serial test test-deep test-boot test-shell test-marker-surface test-syscall test-exception test-exception-div0 test-exception-gpf test-exception-pagefault test-scheduler test-paging test-memory test-usermode test-timer test-timer-preemption test-allocator test-address-space test-syscall-negative test-syscall-file test-elf-loader test-process-syscall test-process-lifecycle test-exec-args test-process-fd test-e820-frame test-e820 test-ramdisk test-vfs test-scheduler-safety test-vm test-ipc test-red-team test-blue-team test-static-analysis test-qemu-preflight test-red-team-tooling test-meta-loop test-shell-io test-userland test-simplefs test-guest-disk clean FORCE

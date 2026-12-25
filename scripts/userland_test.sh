@@ -1,0 +1,127 @@
+#!/usr/bin/env bash
+# End-to-end test of the user-mode system on a private copy of the disk image.
+set -u
+
+PATH="${TOOLCHAIN_PATH:-/home/ngocnt/opt/cross/bin:/home/ngocnt/opt/bin}:$PATH"
+
+BUILD_DIR="${BUILD_DIR:-build}"
+SOURCE_IMG="${OS_IMG:-build/os.img}"
+OS_IMG="$BUILD_DIR/userland-test.img"
+FS_PARTITION_LBA=2048
+QEMU="${QEMU:-qemu-system-i386}"
+QEMU_BIOS_DIR="${QEMU_BIOS_DIR:-}"
+SCRIPTS="$(dirname "$0")"
+source "$SCRIPTS/qemu_runtime.sh"
+
+work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT
+
+fail() {
+  echo "[FAIL] $*" >&2
+  exit 1
+}
+
+run_scenario() {
+  scenario="$1"
+  TASK_NAME="userland-$scenario"
+  SERIAL_LOG="$BUILD_DIR/serial.userland.$scenario.log"
+  QEMU_LOG="$BUILD_DIR/qemu.userland.$scenario.log"
+  rm -f "$work/monitor.$scenario"
+  qemu_runtime_begin || exit 1
+  QEMU_BIOS_DIR="$QEMU_BIOS_DIR" timeout 300 python3 \
+    "$SCRIPTS/userland_driver.py" "$scenario" "$QEMU_RUNTIME_QEMU_PATH" \
+    "${DRIVE:-$OS_IMG}" "$SERIAL_LOG" "$work/monitor.$scenario" 2>"$QEMU_LOG"
+  status=$?
+  cat "$QEMU_LOG" >&2
+  qemu_runtime_verify "$status" interactive || fail "$scenario scenario failed"
+}
+
+echo "=== Testing User-Mode System ==="
+[ -f "$SOURCE_IMG" ] || fail "$SOURCE_IMG not found; run make all first"
+cp "$SOURCE_IMG" "$OS_IMG" || fail "cannot copy the image"
+qemu_runtime_preflight || exit 1
+
+run_scenario main
+run_scenario second-boot
+
+python3 tools/simplefs.py check "$OS_IMG" --lba "$FS_PARTITION_LBA" ||
+  fail "filesystem is inconsistent after use"
+text="$(python3 tools/simplefs.py cat "$OS_IMG" guest.txt \
+  --lba "$FS_PARTITION_LBA")" || fail "host cannot read the guest's file"
+[ "$text" = "from the guest" ] || fail "unexpected guest file: $text"
+echo "[PASS] host reads the file the guest wrote"
+
+entry_field() {  # file number, byte offset in its directory entry
+  od -An -tu4 -N 4 -j "$((FS_PARTITION_LBA * 512 + 512 + $1 * 64 + $2))" \
+    "$SOURCE_IMG" | tr -d ' '
+}
+
+# Fail every write to one directory sector and to the last sector of /sh, as a
+# bad disk would.
+sh_last="$((FS_PARTITION_LBA + $(entry_field 1 36) + $(entry_field 1 44) - 1))"
+cp "$SOURCE_IMG" "$OS_IMG" || fail "cannot copy the image"
+cat > "$work/write-error.conf" <<CONF
+[inject-error]
+event = "write_aio"
+iotype = "write"
+errno = "5"
+sector = "$((FS_PARTITION_LBA + 3))"
+once = "off"
+[inject-error]
+event = "write_aio"
+iotype = "write"
+errno = "5"
+sector = "$sh_last"
+once = "off"
+CONF
+DRIVE="blkdebug:$work/write-error.conf:$OS_IMG" run_scenario write-error
+python3 tools/simplefs.py check "$OS_IMG" --lba "$FS_PARTITION_LBA" ||
+  fail "filesystem is inconsistent after failed writes"
+
+# Make the first file after the programs and the last directory sector unreadable
+# once the guest has run sync.
+cp "$SOURCE_IMG" "$OS_IMG" || fail "cannot copy the image"
+readme="$(python3 tools/simplefs.py list "$SOURCE_IMG" \
+  --lba "$FS_PARTITION_LBA" | grep -n 'readme.txt' | cut -d: -f1)"
+cat > "$work/read-error.conf" <<CONF
+[set-state]
+event = "flush_to_os"
+state = "1"
+new_state = "2"
+CONF
+for sector in "$((FS_PARTITION_LBA + 4))" \
+  "$((FS_PARTITION_LBA + $(entry_field "$((readme - 1))" 36)))"; do
+  cat >> "$work/read-error.conf" <<CONF
+[inject-error]
+event = "read_aio"
+iotype = "read"
+errno = "5"
+state = "2"
+sector = "$sector"
+once = "off"
+CONF
+done
+DRIVE="blkdebug:$work/read-error.conf:$OS_IMG" run_scenario read-error
+
+# RT-FS-003: damage the filesystem in different ways: the superblock, two files sharing
+# their sectors, and two files with one name. The kernel must fall back without
+# touching the disk.
+patch_image() {
+  printf "$2" | dd of="$OS_IMG" bs=1 conv=notrunc 2>/dev/null \
+    seek="$((FS_PARTITION_LBA * 512 + $1))" || fail "cannot damage the image"
+}
+for damage in "0 XXXX" "$((512 + 64 + 36)) \\005\\000" "$((512 + 64 + 4)) init\\000"; do
+  cp "$SOURCE_IMG" "$OS_IMG" || fail "cannot copy the image"
+  patch_image "${damage%% *}" "${damage#* }"
+  if python3 tools/simplefs.py check "$OS_IMG" --lba "$FS_PARTITION_LBA" \
+    >/dev/null 2>&1; then
+    fail "the host tool accepts a damaged filesystem"
+  fi
+  before="$(sha256sum < "$OS_IMG")"
+  run_scenario damaged
+  [ "$(sha256sum < "$OS_IMG")" = "$before" ] ||
+    fail "a damaged filesystem was modified"
+  echo "[PASS] damaged filesystem is left untouched"
+done
+
+echo "USERLAND_TEST_OK"

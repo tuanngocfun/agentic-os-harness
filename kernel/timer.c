@@ -1,6 +1,7 @@
 #include "timer.h"
 #include "scheduler.h"
 #include "process.h"
+#include "console.h"
 #include <stdint.h>
 
 #define PIT_CHANNEL0 0x40
@@ -20,6 +21,8 @@ void timer_handler(void) {
 
 uint32_t timer_interrupt(uint32_t interrupted_esp) {
     timer_ticks++;
+    console_poll_serial();
+    process_wake_sleepers(timer_ticks);
     uint32_t next_esp = scheduler_preempt(interrupted_esp);
     return process_deliver_signals(next_esp);
 }

@@ -6,12 +6,16 @@
 #define MAX_TRACKED_MEMORY 0x20000000u
 #define MAX_FRAMES (MAX_TRACKED_MEMORY / FRAME_SIZE)
 #define RESERVED_LOW_END 0x00300000u
+/* Page tables must live below this line, where memory is identity mapped. */
+#define PAGE_TABLE_POOL_END 0x00400000u
 
 static uint8_t frame_bitmap[MAX_FRAMES / 8];
 static uint16_t frame_refcounts[MAX_FRAMES];
 static uint32_t total_frames = 0;
 static uint32_t used_frames = 0;
 static int frame_initialized = 0;
+/* No free frame exists between PAGE_TABLE_POOL_END and this frame number. */
+static uint32_t high_search_start = PAGE_TABLE_POOL_END / FRAME_SIZE;
 #if defined(ENABLE_VM_SELFTEST) || defined(ENABLE_REDTEAM_SELFTEST)
 static int32_t frame_fail_after = -1;
 #endif
@@ -36,6 +40,13 @@ static void bitmap_clear(uint32_t frame) {
 
 static int bitmap_test(uint32_t frame) {
     return (frame_bitmap[frame / 8] >> (frame % 8)) & 1u;
+}
+
+static void note_frame_freed(uint32_t frame) {
+    if (frame >= PAGE_TABLE_POOL_END / FRAME_SIZE &&
+        frame < high_search_start) {
+        high_search_start = frame;
+    }
 }
 
 static void mark_allocated(uint32_t start_addr, uint32_t end_addr) {
@@ -66,6 +77,7 @@ static void mark_free(uint32_t start_addr, uint32_t end_addr) {
                 used_frames--;
             }
             frame_refcounts[frame] = 0;
+            note_frame_freed(frame);
         }
     }
 }
@@ -112,6 +124,7 @@ void frame_init(void) {
         frame_refcounts[i] = i < total_frames ? 1 : 0;
     }
     used_frames = total_frames;
+    high_search_start = PAGE_TABLE_POOL_END / FRAME_SIZE;
 
 #if defined(ENABLE_VM_SELFTEST) || defined(ENABLE_REDTEAM_SELFTEST)
     frame_fail_after = -1;
@@ -145,11 +158,7 @@ void frame_init(void) {
     frame_initialized = 1;
 }
 
-uint32_t frame_alloc_below(uint32_t limit) {
-    if (!frame_initialized || limit == 0) {
-        return 0;
-    }
-
+static int allocation_allowed(void) {
 #if defined(ENABLE_VM_SELFTEST) || defined(ENABLE_REDTEAM_SELFTEST)
     if (frame_fail_after == 0) {
         return 0;
@@ -158,14 +167,14 @@ uint32_t frame_alloc_below(uint32_t limit) {
         frame_fail_after--;
     }
 #endif
+    return frame_initialized;
+}
 
-    uint32_t max_frame = limit / FRAME_SIZE;
-    if (max_frame > total_frames) {
-        max_frame = total_frames;
+static uint32_t take_first_free(uint32_t first, uint32_t end) {
+    if (end > total_frames) {
+        end = total_frames;
     }
-
-    uint32_t start_frame = RESERVED_LOW_END / FRAME_SIZE;
-    for (uint32_t frame = start_frame; frame < max_frame; frame++) {
+    for (uint32_t frame = first; frame < end; frame++) {
         if (!bitmap_test(frame)) {
             bitmap_set(frame);
             used_frames++;
@@ -173,12 +182,35 @@ uint32_t frame_alloc_below(uint32_t limit) {
             return frame * FRAME_SIZE;
         }
     }
-
     return 0;
 }
 
+uint32_t frame_alloc_below(uint32_t limit) {
+    if (limit == 0 || !allocation_allowed()) {
+        return 0;
+    }
+    return take_first_free(RESERVED_LOW_END / FRAME_SIZE, limit / FRAME_SIZE);
+}
+
+/*
+ * Ordinary pages come from above the page-table pool. Taking them from the
+ * bottom would let user memory use up the only frames that can hold page
+ * tables, and then no process could be created even with free RAM.
+ */
 uint32_t frame_alloc(void) {
-    return frame_alloc_below(total_frames * FRAME_SIZE);
+    uint32_t phys;
+
+    if (!allocation_allowed()) {
+        return 0;
+    }
+    phys = take_first_free(high_search_start, total_frames);
+    if (phys) {
+        high_search_start = phys / FRAME_SIZE + 1;
+        return phys;
+    }
+    high_search_start = total_frames;
+    return take_first_free(RESERVED_LOW_END / FRAME_SIZE,
+                           PAGE_TABLE_POOL_END / FRAME_SIZE);
 }
 
 int frame_retain(uint32_t phys_addr) {
@@ -217,6 +249,7 @@ int frame_release(uint32_t phys_addr) {
     frame_refcounts[frame]--;
     if (frame_refcounts[frame] == 0) {
         bitmap_clear(frame);
+        note_frame_freed(frame);
         if (used_frames > 0) {
             used_frames--;
         }

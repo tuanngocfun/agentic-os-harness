@@ -5,10 +5,14 @@
 #include "vfs.h"
 #include "pipe.h"
 #include "uaccess.h"
+#include "console.h"
+#include "serial.h"
 #include "syscall.h"
 #include <stdint.h>
 
 #define STACK_SLOTS 16
+/* Written at the low end of each kernel stack; a change means overflow. */
+#define STACK_CANARY 0x5AFE57ACu
 #define STACK_SLOT_SIZE (KERNEL_STACK_SIZE / sizeof(uint32_t))
 
 static struct process process_table[MAX_PROCESSES];
@@ -16,6 +20,8 @@ static uint32_t next_pid = 1;
 static uint32_t process_count = 0;
 static uint32_t stack_pool[STACK_SLOTS * STACK_SLOT_SIZE];
 static uint16_t stack_free_bitmap = 0xFFFF;  // All 16 slots free initially
+
+static int process_fd_retain(enum process_fd_kind kind, int handle);
 
 int process_allow_test_marker(struct process *proc, uint32_t marker) {
     uint32_t word;
@@ -66,21 +72,30 @@ void process_fd_table_init(struct process *proc) {
     }
 }
 
-int process_fd_install_typed(struct process *proc, enum process_fd_kind kind,
-                             int handle, uint32_t flags) {
-    if (!proc || kind == PROCESS_FD_NONE || handle < 0 ||
-        (flags & ~PROCESS_FD_CLOEXEC) != 0) {
-        return VFS_EINVAL;
-    }
+int process_fd_find_free(const struct process *proc) {
     for (int fd = 0; fd < PROCESS_MAX_FDS; fd++) {
         if (proc->fds[fd].kind == PROCESS_FD_NONE) {
-            proc->fds[fd].kind = kind;
-            proc->fds[fd].handle = handle;
-            proc->fds[fd].flags = flags;
             return fd;
         }
     }
     return VFS_EMFILE;
+}
+
+int process_fd_install_typed(struct process *proc, enum process_fd_kind kind,
+                             int handle, uint32_t flags) {
+    int fd;
+
+    if (!proc || kind == PROCESS_FD_NONE || handle < 0 ||
+        (flags & ~PROCESS_FD_CLOEXEC) != 0) {
+        return VFS_EINVAL;
+    }
+    fd = process_fd_find_free(proc);
+    if (fd >= 0) {
+        proc->fds[fd].kind = kind;
+        proc->fds[fd].handle = handle;
+        proc->fds[fd].flags = flags;
+    }
+    return fd;
 }
 
 int process_fd_install(struct process *proc, int handle, uint32_t flags) {
@@ -121,6 +136,9 @@ int process_fd_close(struct process *proc, int fd) {
     if (kind == PROCESS_FD_PIPE_READ || kind == PROCESS_FD_PIPE_WRITE) {
         return pipe_close(handle) == PIPE_SUCCESS ? VFS_SUCCESS : VFS_EIO;
     }
+    if (kind == PROCESS_FD_CONSOLE) {
+        return VFS_SUCCESS;
+    }
     return vfs_close(handle);
 }
 
@@ -158,15 +176,52 @@ int process_fd_inherit(struct process *child, const struct process *parent) {
         if (kind == PROCESS_FD_NONE) {
             continue;
         }
-        if ((kind == PROCESS_FD_PIPE_READ || kind == PROCESS_FD_PIPE_WRITE) ?
-                pipe_retain(handle) != PIPE_SUCCESS :
-                vfs_retain(handle) != VFS_SUCCESS) {
+        if (process_fd_retain(kind, handle) != VFS_SUCCESS) {
             process_fd_close_all(child);
             return VFS_EBADF;
         }
         child->fds[fd] = parent->fds[fd];
     }
     return VFS_SUCCESS;
+}
+
+static int process_fd_retain(enum process_fd_kind kind, int handle) {
+    switch (kind) {
+        case PROCESS_FD_CONSOLE:
+            return VFS_SUCCESS;
+        case PROCESS_FD_PIPE_READ:
+        case PROCESS_FD_PIPE_WRITE:
+            return pipe_retain(handle) == PIPE_SUCCESS ? VFS_SUCCESS :
+                                                         VFS_EBADF;
+        case PROCESS_FD_VFS:
+            return vfs_retain(handle);
+        case PROCESS_FD_NONE:
+        default:
+            return VFS_EBADF;
+    }
+}
+
+int process_fd_duplicate(struct process *proc, int old_fd, int new_fd) {
+    enum process_fd_kind kind;
+    int handle;
+
+    if (new_fd < 0 || new_fd >= PROCESS_MAX_FDS ||
+        process_fd_get(proc, old_fd, &kind, &handle) != VFS_SUCCESS) {
+        return VFS_EBADF;
+    }
+    if (old_fd == new_fd) {
+        return new_fd;
+    }
+    if (process_fd_retain(kind, handle) != VFS_SUCCESS) {
+        return VFS_EBADF;
+    }
+    if (proc->fds[new_fd].kind != PROCESS_FD_NONE) {
+        (void)process_fd_close(proc, new_fd);
+    }
+    proc->fds[new_fd].kind = kind;
+    proc->fds[new_fd].handle = handle;
+    proc->fds[new_fd].flags = 0;
+    return new_fd;
 }
 
 static uint32_t *allocate_stack(uint32_t size) {
@@ -178,6 +233,7 @@ static uint32_t *allocate_stack(uint32_t size) {
     for (int i = 0; i < STACK_SLOTS; i++) {
         if (stack_free_bitmap & (1 << i)) {
             stack_free_bitmap &= ~(1 << i);  // Mark as used
+            stack_pool[i * STACK_SLOT_SIZE] = STACK_CANARY;
             return &stack_pool[i * STACK_SLOT_SIZE];
         }
     }
@@ -197,6 +253,16 @@ static void free_stack(uint32_t *stack) {
     if (slot >= 0 && slot < STACK_SLOTS) {
         stack_free_bitmap |= (1 << slot);  // Mark as free
     }
+}
+
+/* Slots are reused, so nothing about a previous owner may survive in them. */
+static void process_reset_identity(struct process *proc) {
+    memset(proc->name, 0, sizeof(proc->name));
+    proc->wake_tick = 0;
+    proc->pgid = 0;
+    proc->is_protected = 0;
+    proc->controls_terminal = 0;
+    proc->stack_limit = 0;
 }
 
 void process_init(void) {
@@ -252,6 +318,7 @@ struct process *process_create(uint32_t entry_point, int is_user) {
 
     // Initialize signal state
     process_signal_init(proc);
+    process_reset_identity(proc);
 
     // Initialize heap in a high user range below USER_STACK_TOP.
     proc->heap_start = PROCESS_HEAP_START;
@@ -338,6 +405,7 @@ struct process *process_create_preemptive(uint32_t entry_point) {
     proc->blocked_buffer = 0;
     proc->blocked_count = 0;
     process_signal_init(proc);
+    process_reset_identity(proc);
     proc->heap_start = PROCESS_HEAP_START;
     proc->heap_end = PROCESS_HEAP_START;
     process_fd_table_init(proc);
@@ -437,6 +505,9 @@ struct process *process_fork(struct process *parent,
     process_signal_init(child);
     child->heap_start = parent->heap_start;
     child->heap_end = parent->heap_end;
+    child->stack_limit = parent->stack_limit;
+    child->pgid = parent->pgid;
+    memcpy(child->name, parent->name, sizeof(child->name));
     child->next = NULL;
 
     if (process_fd_inherit(child, parent) != VFS_SUCCESS) {
@@ -491,6 +562,7 @@ void process_destroy(struct process *proc) {
     process_signal_init(proc);
     proc->heap_start = 0;
     proc->heap_end = 0;
+    process_reset_identity(proc);
     proc->user_stack = NULL;
     proc->next = NULL;
     process_fd_table_init(proc);
@@ -627,8 +699,8 @@ void process_wake_pipe_waiter(int pipe_index, enum block_reason reason) {
         }
         if ((kind == PROCESS_FD_PIPE_READ || kind == PROCESS_FD_PIPE_WRITE) &&
             pipe_handle_index(handle) == pipe_index) {
+            /* Wake them all: end of file concerns every reader. */
             scheduler_wake(proc);
-            return;
         }
     }
 }
@@ -651,6 +723,12 @@ void process_mark_exit(struct process *proc, uint32_t exit_code) {
     process_fd_close_all(proc);
     proc->state = PROCESS_ZOMBIE;
     proc->block_reason = BLOCK_NONE;
+    if (proc->controls_terminal) {
+        /* Free the terminal for the next shell and end the job it left. */
+        proc->controls_terminal = 0;
+        (void)process_interrupt_group(console_get_foreground());
+        console_set_foreground(0);
+    }
 
     encoded_status = proc->killed_by_signal ?
         W_EXITCODE(0, proc->killed_by_signal) : W_EXITCODE(proc->exit_code, 0);
@@ -689,7 +767,8 @@ void process_mark_exit(struct process *proc, uint32_t exit_code) {
 }
 
 void process_mark_signal_exit(struct process *proc, uint32_t signum) {
-    if (!proc || (signum != SIGKILL && signum != SIGTERM)) {
+    if (!proc || (signum != SIGKILL && signum != SIGTERM &&
+                  signum != SIGINT)) {
         return;
     }
     proc->pending_signals &= ~(1u << signum);
@@ -736,8 +815,89 @@ static void process_complete_pipe_io(struct process *proc) {
     proc->blocked_count = 0;
 }
 
+void process_begin_console_wait(struct process *proc, uint32_t buffer,
+                                uint32_t count) {
+    if (!proc) {
+        return;
+    }
+    proc->block_reason = BLOCK_CONSOLE_READ;
+    proc->blocked_buffer = buffer;
+    proc->blocked_count = count;
+}
+
+void process_wake_console_reader(void) {
+    uint32_t foreground = console_get_foreground();
+
+    for (int i = 0; i < MAX_PROCESSES; i++) {
+        if (process_table[i].state == PROCESS_BLOCKED &&
+            process_table[i].block_reason == BLOCK_CONSOLE_READ &&
+            (foreground == 0 || process_table[i].pgid == foreground)) {
+            scheduler_wake(&process_table[i]);
+            return;
+        }
+    }
+}
+
+void process_begin_sleep(struct process *proc, uint32_t wake_tick) {
+    if (!proc) {
+        return;
+    }
+    proc->block_reason = BLOCK_SLEEP;
+    proc->wake_tick = wake_tick;
+}
+
+void process_wake_sleepers(uint32_t now) {
+    for (int i = 0; i < MAX_PROCESSES; i++) {
+        struct process *proc = &process_table[i];
+
+        /* Signed distance keeps this right when the tick counter wraps. */
+        if (proc->state == PROCESS_BLOCKED &&
+            proc->block_reason == BLOCK_SLEEP &&
+            (int32_t)(now - proc->wake_tick) >= 0) {
+            proc->block_reason = BLOCK_NONE;
+            scheduler_wake(proc);
+        }
+    }
+}
+
+/* The reader's address space is active here, so its buffer is reachable. */
+static void process_complete_console_read(struct process *proc) {
+    int result;
+
+    if (proc->block_reason != BLOCK_CONSOLE_READ) {
+        return;
+    }
+    result = console_read((void *)proc->blocked_buffer, proc->blocked_count);
+    if (proc->esp) {
+        ((struct interrupt_frame *)proc->esp)->eax =
+            result == CONSOLE_WOULD_BLOCK ? SYSCALL_EAGAIN : (uint32_t)result;
+    }
+    proc->block_reason = BLOCK_NONE;
+    proc->blocked_buffer = 0;
+    proc->blocked_count = 0;
+}
+
+/*
+ * Kernel stacks sit next to each other, so an overflow would silently corrupt
+ * another process. Stop the machine instead of running on damaged state.
+ */
+static void process_check_stacks(void) {
+    for (int i = 0; i < MAX_PROCESSES; i++) {
+        if (process_table[i].state != PROCESS_DEAD &&
+            process_table[i].kernel_stack &&
+            process_table[i].kernel_stack[0] != STACK_CANARY) {
+            serial_puts("KERNEL_PANIC:STACK_OVERFLOW\n");
+            while (1) {
+                asm volatile("cli; hlt");
+            }
+        }
+    }
+}
+
 void process_complete_context_switch(void) {
     struct process *current = process_get_current();
+
+    process_check_stacks();
 
     if (current && current->wait_completion_pending) {
         if (current->wait_status_ptr &&
@@ -753,6 +913,7 @@ void process_complete_context_switch(void) {
     }
     if (current) {
         process_complete_pipe_io(current);
+        process_complete_console_read(current);
     }
 
     for (int i = 0; i < MAX_PROCESSES; i++) {
@@ -791,12 +952,73 @@ void process_signal_init(struct process *proc) {
 
 int process_send_signal(struct process *proc, uint32_t signum) {
     if (!proc || (signum != SIGKILL && signum != SIGTERM &&
-                  signum != SIGCHLD) ||
+                  signum != SIGINT && signum != SIGCHLD) ||
         proc->state == PROCESS_DEAD || proc->state == PROCESS_ZOMBIE) {
         return -1;
     }
+    if (proc->state == PROCESS_BLOCKED && signum != SIGCHLD) {
+        /* It may never run again on its own, so end it right here. */
+        process_mark_signal_exit(proc, signum);
+        return 0;
+    }
     proc->pending_signals |= 1u << signum;
     return 0;
+}
+
+struct process *process_at(uint32_t index) {
+    return index < MAX_PROCESSES ? &process_table[index] : NULL;
+}
+
+void process_set_name(struct process *proc, const char *path) {
+    const char *base = path;
+    uint32_t i = 0;
+
+    if (!proc || !path) {
+        return;
+    }
+    for (const char *p = path; *p; p++) {
+        if (*p == '/' && p[1]) {
+            base = p + 1;
+        }
+    }
+    memset(proc->name, 0, sizeof(proc->name));
+    while (i < PROCESS_NAME_MAX - 1 && base[i]) {
+        proc->name[i] = base[i];
+        i++;
+    }
+}
+
+uint32_t process_stack_floor(const struct process *proc) {
+    return proc && proc->stack_limit ? proc->stack_limit : USER_STACK_BOTTOM;
+}
+
+int process_interrupt_group(uint32_t pgid) {
+    int count = 0;
+
+    if (pgid == 0) {
+        return 0;
+    }
+    for (int i = 0; i < MAX_PROCESSES; i++) {
+        struct process *proc = &process_table[i];
+
+        if (proc->state == PROCESS_DEAD || proc->pgid != pgid ||
+            proc->is_protected || proc->controls_terminal) {
+            continue;
+        }
+        if (process_send_signal(proc, SIGINT) == 0) {
+            count++;
+        }
+    }
+    return count;
+}
+
+void process_mark_fault_exit(struct process *proc, uint32_t signum,
+                             uint32_t exit_code) {
+    if (!proc) {
+        return;
+    }
+    proc->killed_by_signal = signum;
+    process_mark_exit(proc, exit_code);
 }
 
 uint32_t process_deliver_signals(uint32_t frame_esp) {
@@ -820,6 +1042,13 @@ uint32_t process_deliver_signals(uint32_t frame_esp) {
         if (current->pending_signals & (1u << SIGTERM)) {
             current->pending_signals &= ~(1u << SIGTERM);
             current->killed_by_signal = SIGTERM;
+            process_mark_exit(current, 0);
+            frame_esp = scheduler_exit_current(frame_esp);
+            continue;
+        }
+        if (current->pending_signals & (1u << SIGINT)) {
+            current->pending_signals &= ~(1u << SIGINT);
+            current->killed_by_signal = SIGINT;
             process_mark_exit(current, 0);
             frame_esp = scheduler_exit_current(frame_esp);
             continue;

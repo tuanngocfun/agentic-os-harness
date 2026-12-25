@@ -19,6 +19,7 @@
 #include "process.h"
 #include "scheduler.h"
 #include "shell.h"
+#include "userland.h"
 #include "string.h"
 
 #ifdef ENABLE_SCHEDULER_SELFTEST
@@ -2217,9 +2218,15 @@ void kernel_main(void) {
             asm volatile("cli; hlt");
         }
     }
-    if (vfs_init(ramdisk_get_device()) != VFS_SUCCESS ||
-        vfs_format() != VFS_SUCCESS ||
-        vfs_mount() != VFS_SUCCESS) {
+#ifdef KERNEL_SELFTEST
+    /* Selftests format and fill the root, so they never touch a real disk. */
+    int root_ready = vfs_init(ramdisk_get_device()) == VFS_SUCCESS &&
+                     vfs_format() == VFS_SUCCESS &&
+                     vfs_mount() == VFS_SUCCESS;
+#else
+    int root_ready = root_mount();
+#endif
+    if (!root_ready) {
         serial_puts("VFS_INIT_FATAL\n");
         while (1) {
             asm volatile("cli; hlt");
@@ -3540,6 +3547,11 @@ void kernel_main(void) {
             asm volatile("cli; hlt");
         }
     }
+#endif
+
+#if !defined(KERNEL_SELFTEST) && !defined(ENABLE_RESCUE_SHELL)
+    userland_start();
+    vga_puts("No usable /init found. Starting the rescue shell.\n");
 #endif
 
     shell_init();

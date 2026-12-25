@@ -1,0 +1,26 @@
+name: test
+
+on:
+  pull_request:
+  push:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # One test looks for an old weakness in the history.
+          fetch-depth: 0
+      - name: Build the scanner image
+        run: docker build -f .oss-scanner/Dockerfile -t agentic-os .
+      - name: Run every test offline
+        run: >
+          docker run --rm --network none --cap-drop ALL
+          --security-opt no-new-privileges agentic-os
+          make test test-deep test-red-team test-static-analysis
+          test-qemu-preflight test-meta-loop

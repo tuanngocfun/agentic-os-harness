@@ -92,6 +92,8 @@ qemu_runtime_begin() {
   QEMU_RUNTIME_RUN_ID="$(date -u +%Y%m%dT%H%M%SZ)-$$"
   QEMU_RUNTIME_STARTED_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
   QEMU_RUNTIME_STARTED_EPOCH="$(date +%s)"
+  # A guest may write to its disk, so hash it before the run as well.
+  QEMU_RUNTIME_BOOTED_SHA="$(sha256sum < "$OS_IMG" | cut -d ' ' -f 1)"
   QEMU_RUNTIME_RECORDED=0
 }
 
@@ -126,7 +128,7 @@ qemu_runtime_record() {
   version_json="$(qemu_runtime_json_escape "$QEMU_RUNTIME_QEMU_VERSION")"
   bios_json="$(qemu_runtime_json_escape "$QEMU_BIOS_DIR")"
 
-  printf '{"run_id":"%s","task":"%s","started_at":"%s","ended_at":"%s","completion_mode":"%s","qemu_status":%s,"qemu_path":"%s","qemu_version":"%s","bios_dir":"%s","bios_sha256":"%s","kvmvapic_sha256":"%s","vgabios_sha256":"%s","os_image":"%s","os_image_sha256":"%s","serial_log":"%s","serial_log_sha256":"%s","serial_nonempty":%s,"serial_fresh":%s,"runtime_executed":true}\n' "$QEMU_RUNTIME_RUN_ID" "$task_json" "$QEMU_RUNTIME_STARTED_AT" "$ended_at" "$completion_mode" "$qemu_status" "$qemu_json" "$version_json" "$bios_json" "$QEMU_RUNTIME_BIOS_SHA256" "$QEMU_RUNTIME_KVMVAPIC_SHA256" "$QEMU_RUNTIME_VGABIOS_SHA256" "$OS_IMG" "$image_sha" "$SERIAL_LOG" "$serial_sha" "$serial_nonempty" "$serial_fresh" >> "$QEMU_RUNTIME_EVIDENCE_LOG"
+  printf '{"run_id":"%s","task":"%s","started_at":"%s","ended_at":"%s","completion_mode":"%s","qemu_status":%s,"qemu_path":"%s","qemu_version":"%s","bios_dir":"%s","bios_sha256":"%s","kvmvapic_sha256":"%s","vgabios_sha256":"%s","os_image":"%s","os_image_sha256":"%s","booted_image_sha256":"%s","serial_log":"%s","serial_log_sha256":"%s","serial_nonempty":%s,"serial_fresh":%s,"runtime_executed":true}\n' "$QEMU_RUNTIME_RUN_ID" "$task_json" "$QEMU_RUNTIME_STARTED_AT" "$ended_at" "$completion_mode" "$qemu_status" "$qemu_json" "$version_json" "$bios_json" "$QEMU_RUNTIME_BIOS_SHA256" "$QEMU_RUNTIME_KVMVAPIC_SHA256" "$QEMU_RUNTIME_VGABIOS_SHA256" "$OS_IMG" "$image_sha" "$QEMU_RUNTIME_BOOTED_SHA" "$SERIAL_LOG" "$serial_sha" "$serial_nonempty" "$serial_fresh" >> "$QEMU_RUNTIME_EVIDENCE_LOG"
 
   QEMU_RUNTIME_RECORDED=1
 }

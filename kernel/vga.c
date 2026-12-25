@@ -1,4 +1,5 @@
 #include "vga.h"
+#include "io.h"
 #include <stddef.h>
 
 #define VGA_WIDTH 80
@@ -12,7 +13,7 @@ enum vga_color {
 };
 
 static uint16_t vga_entry(char c, uint8_t color) {
-    return (uint16_t)c | ((uint16_t)color << 8);
+    return (uint16_t)((uint8_t)c | ((uint16_t)color << 8));
 }
 
 static uint8_t vga_color(enum vga_color fg, enum vga_color bg) {
@@ -22,6 +23,15 @@ static uint8_t vga_color(enum vga_color fg, enum vga_color bg) {
 static size_t vga_row;
 static size_t vga_col;
 static uint8_t vga_attr;
+
+static void vga_update_cursor(void) {
+    uint16_t position = (uint16_t)(vga_row * VGA_WIDTH + vga_col);
+
+    io_out8(0x3D4, 0x0F);
+    io_out8(0x3D5, (uint8_t)position);
+    io_out8(0x3D4, 0x0E);
+    io_out8(0x3D5, (uint8_t)(position >> 8));
+}
 
 void vga_init(void) {
     vga_row = 0;
@@ -36,6 +46,7 @@ void vga_clear(void) {
     }
     vga_row = 0;
     vga_col = 0;
+    vga_update_cursor();
 }
 
 static void vga_scroll(void) {
@@ -49,13 +60,25 @@ static void vga_scroll(void) {
     vga_col = 0;
 }
 
-void vga_putc(char c) {
+static void vga_put_cell(char c) {
     if (c == '\n') {
         vga_col = 0;
         vga_row++;
         if (vga_row >= VGA_HEIGHT) {
             vga_scroll();
         }
+        return;
+    }
+
+    if (c == '\r') {
+        vga_col = 0;
+        return;
+    }
+
+    if (c == '\t') {
+        do {
+            vga_put_cell(' ');
+        } while (vga_col % 8 != 0);
         return;
     }
 
@@ -80,8 +103,14 @@ void vga_putc(char c) {
     }
 }
 
+void vga_putc(char c) {
+    vga_put_cell(c);
+    vga_update_cursor();
+}
+
 void vga_puts(const char *str) {
     while (*str) {
-        vga_putc(*str++);
+        vga_put_cell(*str++);
     }
+    vga_update_cursor();
 }

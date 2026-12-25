@@ -55,9 +55,7 @@ int uaccess_readable(uint32_t address, uint32_t size) {
     first = address & PAGE_MASK;
     last = (address + size - 1) & PAGE_MASK;
     for (uint32_t page = first;; page += PAGE_SIZE) {
-        uint32_t flags = paging_get_page_flags_in_directory(proc->cr3, page);
-        if ((flags & (PAGE_PRESENT | PAGE_USER)) !=
-            (PAGE_PRESENT | PAGE_USER)) {
+        if (vm_prepare_user_read_page(proc, page) != VM_FAULT_HANDLED) {
             return 0;
         }
         if (page == last) {

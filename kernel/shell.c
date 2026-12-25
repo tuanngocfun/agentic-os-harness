@@ -65,7 +65,7 @@ static void shell_execute(const char *cmd) {
         print_uint32(total_kb / 1024);
         vga_puts(" MB total\n");
     } else if (strcmp(cmd, "version") == 0) {
-        vga_puts("x86 Bare Metal OS v0.1.0\n");
+        vga_puts("x86 Bare Metal OS v1.0.0 (rescue shell)\n");
         vga_puts("Built with i686-elf-gcc 13.2.0\n");
     } else if (strcmp(cmd, "reboot") == 0) {
         vga_puts("Rebooting system...\n");

@@ -1,6 +1,5 @@
 #include "keyboard.h"
-#include "serial.h"
-#include "vga.h"
+#include "console.h"
 #include <stdint.h>
 
 #define KEYBOARD_DATA_PORT 0x60
@@ -33,6 +32,28 @@ static const char scancode_table[128] = {
     0, 0, 0, 0, 0, 0, 0, 0
 };
 
+static const char shifted_table[128] = {
+    0,  27, '!', '@', '#', '$', '%', '^', '&', '*', '(', ')', '_', '+', '\b',
+    '\t', 'Q', 'W', 'E', 'R', 'T', 'Y', 'U', 'I', 'O', 'P', '{', '}', '\n',
+    0, 'A', 'S', 'D', 'F', 'G', 'H', 'J', 'K', 'L', ':', '"', '~',
+    0, '|', 'Z', 'X', 'C', 'V', 'B', 'N', 'M', '<', '>', '?', 0,
+    '*', 0, ' '
+};
+
+#define SCANCODE_EXTENDED   0xE0
+#define SCANCODE_RELEASE    0x80
+#define SCANCODE_CTRL       0x1D
+#define SCANCODE_LSHIFT     0x2A
+#define SCANCODE_RSHIFT     0x36
+#define SCANCODE_CAPS       0x3A
+#define SCANCODE_ENTER      0x1C
+#define SCANCODE_SLASH      0x35
+
+static int shift_down;
+static int ctrl_down;
+static int caps_on;
+static int extended;
+
 static void buffer_put(char c) {
     int next = (buffer_head + 1) % KEYBOARD_BUFFER_SIZE;
     if (next != buffer_tail) {
@@ -43,13 +64,57 @@ static void buffer_put(char c) {
 
 void keyboard_handler(void) {
     uint8_t scancode = inb(KEYBOARD_DATA_PORT);
+    int was_extended = extended;
+    uint8_t key = scancode & (uint8_t)~SCANCODE_RELEASE;
+    int pressed = (scancode & SCANCODE_RELEASE) == 0;
+    char c;
 
-    if (scancode & 0x80) {
+    extended = 0;
+    if (scancode == SCANCODE_EXTENDED) {
+        extended = 1;
+        return;
+    }
+    if (key == SCANCODE_CTRL) {
+        ctrl_down = pressed;
+        return;
+    }
+    /* Navigation keys arrive wrapped in fake shifts; only honour real ones. */
+    if ((key == SCANCODE_LSHIFT || key == SCANCODE_RSHIFT)) {
+        if (!was_extended) {
+            shift_down = pressed;
+        }
+        return;
+    }
+    if (!pressed ||
+        (was_extended && key != SCANCODE_ENTER && key != SCANCODE_SLASH)) {
+        return;
+    }
+    if (key == SCANCODE_CAPS) {
+        caps_on = !caps_on;
         return;
     }
 
-    char c = scancode_table[scancode];
-    if (c) {
+    c = shift_down && !was_extended ? shifted_table[key] : scancode_table[key];
+    if (caps_on && c >= 'a' && c <= 'z') {
+        c = (char)(c - 'a' + 'A');
+    } else if (caps_on && c >= 'A' && c <= 'Z') {
+        c = (char)(c - 'A' + 'a');
+    }
+    if (ctrl_down) {
+        if (c >= 'a' && c <= 'z') {
+            c = (char)(c - 'a' + 1);
+        } else if (c >= 'A' && c <= 'Z') {
+            c = (char)(c - 'A' + 1);
+        } else {
+            return;
+        }
+    }
+    if (!c) {
+        return;
+    }
+    if (console_active()) {
+        console_input(c);
+    } else {
         buffer_put(c);
     }
 }
@@ -80,4 +145,13 @@ char keyboard_getchar(void) {
     char c = key_buffer[buffer_tail];
     buffer_tail = (buffer_tail + 1) % KEYBOARD_BUFFER_SIZE;
     return c;
+}
+
+int keyboard_try_getchar(char *out) {
+    if (!out || buffer_head == buffer_tail) {
+        return 0;
+    }
+    *out = key_buffer[buffer_tail];
+    buffer_tail = (buffer_tail + 1) % KEYBOARD_BUFFER_SIZE;
+    return 1;
 }
