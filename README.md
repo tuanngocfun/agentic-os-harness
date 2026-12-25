@@ -35,8 +35,9 @@ prove what they check on one emulated machine, not that no bugs are left.
 
 Networking, graphics, more than one CPU, swap, users and file permissions, full
 POSIX signals, and `select`/`poll`. The filesystem is flat, holds at most 32
-files in 2 MB, and can lose recent writes if power is cut. A write that fails
-halfway can leave the part of the file it was replacing half old and half new.
+files in 2 MB, and can lose recent writes if power is cut. If a write
+fails halfway, some of the 512-byte sectors it was replacing are new and the
+rest are still old.
 
 ## Try it
 
