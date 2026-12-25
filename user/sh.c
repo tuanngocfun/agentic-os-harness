@@ -2,6 +2,7 @@
 #include "ulib.h"
 
 #define LINE_MAX     256
+#define KEY_INTERRUPT 0x03
 #define MAX_TOKENS   64
 #define MAX_STAGES   6
 #define PATH_SIZE    64
@@ -393,7 +394,9 @@ static int read_line(char *line) {
     char c;
 
     while ((count = read(STDIN, &c, 1)) > 0 && c != '\n') {
-        if (length < LINE_MAX) {
+        if (c == KEY_INTERRUPT) {
+            length = 0;
+        } else if (length < LINE_MAX) {
             line[length++] = c;
         }
     }

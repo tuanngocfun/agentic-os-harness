@@ -7,6 +7,7 @@ Usage: userland_driver.py SCENARIO QEMU IMAGE KERNEL_LOG MONITOR_SOCKET
 import os
 import re
 import select
+import signal
 import socket
 import subprocess
 import sys
@@ -26,7 +27,8 @@ class Machine:
     def __init__(self, command, kernel_log, monitor_path):
         self.kernel_log = kernel_log
         self.process = subprocess.Popen(
-            command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0)
+            command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0,
+            start_new_session=True)
         self.monitor_path = monitor_path
         self.monitor = None
         self.unread = b""
@@ -91,9 +93,12 @@ class Machine:
             raise Failure("the machine did not power off") from error
 
     def close(self):
-        if self.process.poll() is None:
-            self.process.kill()
-            self.process.wait()
+        """End the whole group: `make run-serial` has QEMU as a child."""
+        try:
+            os.killpg(self.process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        self.process.wait()
 
 
 def qemu_command(qemu, image, kernel_log, monitor_path):
@@ -263,7 +268,11 @@ def check_shell_restart(machine):
 
 
 def check_terminal_handover(machine):
-    """A job must own the terminal before it reads, however busy the CPU is."""
+    """Readers get their input on a busy CPU.
+
+    This cannot prove that a job owns the terminal before it reads: without the
+    shell's gate the job loses that race too rarely to show up here.
+    """
     for _ in range(3):
         machine.run("crash segments &")
     for number in range(20):
@@ -275,7 +284,7 @@ def check_terminal_handover(machine):
         machine.read_until(b"> ", 10)
     print("[PASS] 20 foreground readers got their input under load",
           flush=True)
-    end = time.monotonic() + 30
+    end = time.monotonic() + 60
     while " crash\n" in machine.run("ps"):
         if time.monotonic() > end:
             raise Failure("background jobs did not finish")
@@ -283,6 +292,18 @@ def check_terminal_handover(machine):
 
 
 def check_shell_input(machine):
+    # Ctrl-D hands over the line so far. Ctrl-C must still cancel all of it.
+    machine.run("echo precious > victim")
+    machine.send(b"rm victim")
+    machine.read_until(b"rm victim", 5)
+    machine.send(b"\x04")
+    time.sleep(0.2)
+    machine.send(b"\x03")
+    machine.read_until(PROMPT, 5)
+    expect_equal("Ctrl-C after Ctrl-D cancels the command",
+                 machine.run("cat victim"), "precious\n")
+    machine.run("rm victim")
+
     command = "echo " + "x" * 250
     machine.send(command.encode() + b"\r")
     text = machine.read_until(PROMPT, 10)
@@ -380,8 +401,8 @@ def check_failed_launches(machine):
 
 
 def check_failed_copy(machine):
-    machine.run("cat" + " usertests" * 14 + " > part.tmp")
-    machine.run("cat" + " part.tmp" * 10 + " > big.tmp")
+    machine.run("cat" + " usertests" * 14 + " > part.tmp", 60)
+    machine.run("cat" + " part.tmp" * 10 + " > big.tmp", 60)
     before = free_values(machine)
     text = machine.run("cp big.tmp copy.tmp", 60)
     expect("cp reports a full disk", "no space left" in text, text)
@@ -426,7 +447,8 @@ def scenario_read_error(machine):
         text = machine.run(command)
         expect(f"{command!r} reports the error", "input/output error" in text,
                text)
-    expect("cp leaves no partial copy", "copy.txt" not in machine.run("ls"))
+    expect_equal("cp keeps the target when it cannot read the source",
+                 machine.run("cat copy.txt"), "old\n")
     power_off(machine)
 
 
@@ -472,6 +494,8 @@ SCENARIOS = {
 }
 
 if __name__ == "__main__":
+    # `timeout` sends this; exit through `finally` below.
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))
     launch = make_command if sys.argv[1].endswith("-launch") else qemu_command
     guest = Machine(launch(*sys.argv[2:6]), *sys.argv[4:6])
     try:

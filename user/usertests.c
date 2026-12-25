@@ -130,7 +130,7 @@ static void test_descriptors(void) {
 }
 
 static int holds_text(const char *path, const char *text) {
-    char data[64];
+    char data[128];
     int fd = open(path, O_RDONLY);
     int count = read(fd, data, sizeof(data));
 
@@ -482,6 +482,35 @@ static void test_exec(void) {
     (void)unlink("/ut.bad");
 }
 
+/* A cut-off line would be a different command from the one that was meant. */
+static void test_long_line(void) {
+    char *argv[] = {"sh", 0};
+    char line[300];
+    int child;
+    int fd = open("/ut.long", O_WRONLY | O_CREAT | O_TRUNC);
+
+    memset(line, 'x', sizeof(line));
+    memcpy(line, "echo ", 5);
+    (void)write(fd, line, sizeof(line));
+    (void)write(fd, "\necho after\n", 12);
+    (void)close(fd);
+    child = fork();
+    if (child == 0) {
+        (void)dup2(open("/ut.long", O_RDONLY), STDIN);
+        fd = open("/ut.out", O_WRONLY | O_CREAT | O_TRUNC);
+        (void)dup2(fd, STDOUT);
+        (void)dup2(fd, STDERR);
+        (void)exec("/sh", argv);
+        exit(1);
+    }
+    (void)waitpid(child, 0, 0);
+    check("shell refuses a line that is too long",
+          holds_text("/ut.out", "Shell ready. Type 'help' for commands.\n"
+                                "> sh: line is too long\n> after\n> \n"));
+    (void)unlink("/ut.long");
+    (void)unlink("/ut.out");
+}
+
 int main(void) {
     uint32_t before = free_frames();
 
@@ -498,6 +527,7 @@ int main(void) {
     test_memory();
     test_bad_pointers();
     test_exec();
+    test_long_line();
 
     /* Stack pages touched above stay mapped until exit; nothing else may. */
     check("no kernel memory leak", before - free_frames() <= 12);

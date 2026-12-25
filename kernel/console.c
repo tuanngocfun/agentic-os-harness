@@ -120,8 +120,12 @@ void console_input(char c) {
     if (c == KEY_INTERRUPT) {
         console_puts("^C\n");
         line_length = 0;
-        /* A shell waiting at its prompt survives and just gets a new line. */
+        /*
+         * A shell waiting at its prompt survives. It may already hold the start
+         * of the line, after Ctrl-D, so the key goes along with the new line.
+         */
         if (!process_interrupt_group(foreground_pgid)) {
+            line[line_length++] = KEY_INTERRUPT;
             line[line_length++] = '\n';
             commit_line();
         }
