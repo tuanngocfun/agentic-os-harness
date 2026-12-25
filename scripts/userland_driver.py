@@ -191,6 +191,7 @@ def scenario_main(machine):
 
     check_shell_restart(machine)
     check_terminal_handover(machine)
+    check_shell_input(machine)
     check_failed_launches(machine)
 
     text = machine.run("usertests", 90)
@@ -272,6 +273,43 @@ def check_terminal_handover(machine):
         if time.monotonic() > end:
             raise Failure("background jobs did not finish")
         time.sleep(0.2)
+
+
+def check_shell_input(machine):
+    command = "echo " + "x" * 250
+    machine.send(command.encode() + b"\r")
+    text = machine.read_until(PROMPT, 10)
+    machine.send(b"echo next\r")
+    text += machine.read_until(b"\nnext\r\n> ", 10)
+    expect("the longest line is read whole",
+           text.endswith("x\n> echo next\nnext\n> "), text[-60:])
+
+    machine.run("echo echo one > script.txt")
+    machine.run("echo wc >> script.txt")
+    machine.run("echo for wc >> script.txt")
+    for command in ("sh < script.txt", "cat script.txt | sh"):
+        machine.send(command.encode() + b"\r")
+        text = machine.read_until(b"> 1 2 7\r\n> \r\n> ", 10)
+        expect(f"{command!r} runs line by line", "> one\n" in text, text)
+    machine.run("rm script.txt")
+
+    # A second shell does not own the terminal, but its jobs can still use it.
+    machine.send(b"sh\r")
+    machine.read_until(BANNER, 10)
+    machine.send(b"cat\r")
+    machine.read_until(b"cat\r\n", 5)
+    machine.send(b"line\r")
+    machine.read_until(b"line\r\nline\r\n", 5)
+    machine.send(b"\x04")
+    machine.read_until(b"> ", 5)
+    machine.send(b"sleep 60000\r")
+    machine.read_until(b"\n", 5)
+    time.sleep(0.5)
+    machine.send(b"\x03")
+    machine.read_until(PROMPT, 5)
+    listing = machine.run("ps")
+    expect("Ctrl-C ends a second shell with its job",
+           " sleep\n" not in listing and listing.count(" sh\n") == 1, listing)
 
 
 def processes(machine):

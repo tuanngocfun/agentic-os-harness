@@ -21,6 +21,8 @@ struct pipeline {
 };
 
 static char token_text[LINE_MAX * 2];
+/* Set when this shell owns the terminal and may hand it to its jobs. */
+static int job_control;
 
 static void complain(const char *message) {
     fprintf(STDERR, "sh: %s\n", message);
@@ -227,8 +229,11 @@ static void run_pipeline(const struct pipeline *pipeline) {
     int started = 0;
     int group = 0;
     int previous_read = -1;
+    int takes_terminal = job_control && !pipeline->background;
+    /* Without job control Ctrl-C has to reach the shell and its job alike. */
+    int own_group = job_control || pipeline->background;
 
-    if (!pipeline->background) {
+    if (takes_terminal) {
         int error = pipe(gate);
         if (error < 0) {
             report("sh", "pipe", error);
@@ -251,7 +256,9 @@ static void run_pipeline(const struct pipeline *pipeline) {
         pid = fork();
         if (pid == 0) {
             /* Parent and child both set the group, so neither can be late. */
-            (void)setpgid(0, group);
+            if (own_group) {
+                (void)setpgid(0, group);
+            }
             if (gate[0] >= 0) {
                 wait_at_gate(gate);
             }
@@ -280,7 +287,9 @@ static void run_pipeline(const struct pipeline *pipeline) {
         if (group == 0) {
             group = pid;
         }
-        (void)setpgid(pid, group);
+        if (own_group) {
+            (void)setpgid(pid, group);
+        }
         if (gate[0] >= 0) {
             (void)tcsetpgrp(group);
             close_gate(gate);
@@ -307,7 +316,9 @@ static void run_pipeline(const struct pipeline *pipeline) {
             describe_end(pipeline->stages[i].argv[0], status);
         }
     }
-    (void)tcsetpgrp(0);
+    if (takes_terminal) {
+        (void)tcsetpgrp(0);
+    }
 }
 
 static void reap_background(void) {
@@ -373,30 +384,52 @@ static void run_line(const char *line) {
     run_pipeline(&pipeline);
 }
 
+/*
+ * Returns 1 with a line, 0 at the end of the input, or a negative error. Takes
+ * one byte at a time, because what follows the line may be meant for the
+ * command on it.
+ */
+static int read_line(char *line) {
+    int length = 0;
+    int count;
+    char c;
+
+    while ((count = read(STDIN, &c, 1)) > 0 && c != '\n') {
+        if (length < LINE_MAX) {
+            line[length++] = c;
+        }
+    }
+    if (count < 0 || (count == 0 && length == 0)) {
+        return count;
+    }
+    if (length == LINE_MAX) {
+        complain("line is too long");
+        length = 0;
+    }
+    line[length] = '\0';
+    return 1;
+}
+
 int main(void) {
     char line[LINE_MAX];
 
-    (void)tcsetpgrp(0);
+    job_control = tcsetpgrp(0) == 0;
     printf("Shell ready. Type 'help' for commands.\n");
 
     while (1) {
-        int length;
+        int result;
 
         reap_background();
         printf("> ");
-        length = read(STDIN, line, sizeof(line) - 1);
-        if (length < 0) {
-            report("sh", "input", length);
+        result = read_line(line);
+        if (result < 0) {
+            report("sh", "input", result);
             return 1;
         }
-        if (length == 0) {
+        if (result == 0) {
             printf("\n");
             return 0;
         }
-        if (line[length - 1] == '\n') {
-            length--;
-        }
-        line[length] = '\0';
         run_line(line);
     }
 }
