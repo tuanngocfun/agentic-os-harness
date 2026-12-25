@@ -343,6 +343,9 @@ def check_failed_launches(machine):
             raise Failure(f"launch without pipes: {text!r}")
         expect_equal("a launch without pipes leaks nothing",
                      machine.run("leaks"), "3 descriptors, 1 pipes\n")
+    machine.run("sleep 60000 | sleep 60000 &")
+    expect_equal("commands still start when every pipe is taken",
+                 machine.run("leaks"), "3 descriptors, 0 pipes\n")
     end_sleepers(machine)
     expect_equal("all pipes are back", machine.run("leaks"), clean)
     expect_equal("a later pipeline works", machine.run("echo x | cat | wc"),

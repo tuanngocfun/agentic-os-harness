@@ -233,12 +233,10 @@ static void run_pipeline(const struct pipeline *pipeline) {
     /* Without job control Ctrl-C has to reach the shell and its job alike. */
     int own_group = job_control || pipeline->background;
 
-    if (takes_terminal) {
-        int error = pipe(gate);
-        if (error < 0) {
-            report("sh", "pipe", error);
-            return;
-        }
+    if (takes_terminal && pipe(gate) < 0) {
+        /* Start without a gate, or `kill` could not end what holds the pipes. */
+        gate[0] = -1;
+        gate[1] = -1;
     }
 
     for (int i = 0; i < pipeline->count; i++) {
@@ -290,7 +288,7 @@ static void run_pipeline(const struct pipeline *pipeline) {
         if (own_group) {
             (void)setpgid(pid, group);
         }
-        if (gate[0] >= 0) {
+        if (started == 0 && takes_terminal) {
             (void)tcsetpgrp(group);
             close_gate(gate);
         }
