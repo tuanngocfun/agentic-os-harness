@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-CC="${CC:-/home/ngocnt/opt/cross/bin/i686-elf-gcc}"
+PATH="${TOOLCHAIN_PATH:-/home/ngocnt/opt/cross/bin:/home/ngocnt/opt/bin}:$PATH"
+
+CC="${CC:-i686-elf-gcc}"
 CPPCHECK="${CPPCHECK:-cppcheck}"
 
 fail() {
