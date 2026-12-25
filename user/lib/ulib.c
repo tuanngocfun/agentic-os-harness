@@ -1,0 +1,428 @@
+#include "ulib.h"
+#include <stdarg.h>
+
+int syscall3(uint32_t number, uint32_t a, uint32_t b, uint32_t c) {
+    int result;
+
+    asm volatile("int $0x80"
+                 : "=a"(result)
+                 : "a"(number), "b"(a), "c"(b), "d"(c)
+                 : "memory", "cc");
+    return result;
+}
+
+void exit(int status) {
+    while (1) {
+        (void)syscall3(SYS_EXIT, (uint32_t)status, 0, 0);
+    }
+}
+
+int fork(void) {
+    return syscall3(SYS_FORK, 0, 0, 0);
+}
+
+int exec(const char *path, char *const argv[]) {
+    return syscall3(SYS_EXEC, (uint32_t)path, (uint32_t)argv, 0);
+}
+
+int waitpid(int pid, uint32_t *status, uint32_t options) {
+    int result;
+
+    do {
+        result = syscall3(SYS_WAITPID, (uint32_t)pid, (uint32_t)status,
+                          options);
+    } while ((uint32_t)result == SYSCALL_EAGAIN);
+    return result;
+}
+
+int getpid(void) {
+    return syscall3(SYS_GETPID, 0, 0, 0);
+}
+
+int kill(int pid, int signal) {
+    return syscall3(SYS_KILL, (uint32_t)pid, (uint32_t)signal, 0);
+}
+
+int setpgid(int pid, int pgid) {
+    return syscall3(SYS_SETPGID, (uint32_t)pid, (uint32_t)pgid, 0);
+}
+
+int tcsetpgrp(int pgid) {
+    return syscall3(SYS_TCSETPGRP, (uint32_t)pgid, 0, 0);
+}
+
+int sleep_ms(uint32_t milliseconds) {
+    return syscall3(SYS_SLEEP, milliseconds, 0, 0);
+}
+
+int yield(void) {
+    return syscall3(SYS_YIELD, 0, 0, 0);
+}
+
+int open(const char *path, uint32_t flags) {
+    return syscall3(SYS_OPEN, (uint32_t)path, flags, 0);
+}
+
+int close(int fd) {
+    return syscall3(SYS_CLOSE, (uint32_t)fd, 0, 0);
+}
+
+int read(int fd, void *buffer, uint32_t count) {
+    int result;
+
+    do {
+        result = syscall3(SYS_READ, (uint32_t)fd, (uint32_t)buffer, count);
+    } while ((uint32_t)result == SYSCALL_EAGAIN);
+    return result;
+}
+
+int write(int fd, const void *buffer, uint32_t count) {
+    int result;
+
+    do {
+        result = syscall3(SYS_WRITE, (uint32_t)fd, (uint32_t)buffer, count);
+    } while ((uint32_t)result == SYSCALL_EAGAIN);
+    return result;
+}
+
+int write_all(int fd, const void *buffer, uint32_t count) {
+    const char *bytes = buffer;
+    uint32_t done = 0;
+
+    while (done < count) {
+        int result = write(fd, bytes + done, count - done);
+        if (result < 0) {
+            return result;
+        }
+        if (result == 0) {
+            return (int)SYSCALL_EIO;
+        }
+        done += (uint32_t)result;
+    }
+    return (int)done;
+}
+
+int lseek(int fd, int32_t offset, uint32_t whence) {
+    return syscall3(SYS_LSEEK, (uint32_t)fd, (uint32_t)offset, whence);
+}
+
+int dup2(int old_fd, int new_fd) {
+    return syscall3(SYS_DUP2, (uint32_t)old_fd, (uint32_t)new_fd, 0);
+}
+
+int pipe(int fds[2]) {
+    return syscall3(SYS_PIPE, (uint32_t)&fds[0], (uint32_t)&fds[1], 0);
+}
+
+int unlink(const char *path) {
+    return syscall3(SYS_UNLINK, (uint32_t)path, 0, 0);
+}
+
+int readdir(uint32_t index, struct sys_dirent *entry) {
+    return syscall3(SYS_READDIR, index, (uint32_t)entry, 0);
+}
+
+int stat(const char *path, struct syscall_file_stat *out) {
+    return syscall3(SYS_STAT, (uint32_t)path, (uint32_t)out, 0);
+}
+
+int sync(void) {
+    return syscall3(SYS_SYNC, 0, 0, 0);
+}
+
+int procinfo(uint32_t index, struct sys_procinfo *info) {
+    return syscall3(SYS_PROCINFO, index, (uint32_t)info, 0);
+}
+
+int sysinfo(struct sys_sysinfo *info) {
+    return syscall3(SYS_SYSINFO, (uint32_t)info, 0, 0);
+}
+
+int reboot(uint32_t command) {
+    return syscall3(SYS_REBOOT, command, 0, 0);
+}
+
+void clear_screen(void) {
+    (void)syscall3(SYS_CLEAR, 0, 0, 0);
+}
+
+size_t strlen(const char *s) {
+    size_t length = 0;
+
+    while (s[length]) {
+        length++;
+    }
+    return length;
+}
+
+int strcmp(const char *a, const char *b) {
+    while (*a && *a == *b) {
+        a++;
+        b++;
+    }
+    return (unsigned char)*a - (unsigned char)*b;
+}
+
+int strncmp(const char *a, const char *b, size_t n) {
+    for (size_t i = 0; i < n; i++) {
+        if (a[i] != b[i] || !a[i]) {
+            return (unsigned char)a[i] - (unsigned char)b[i];
+        }
+    }
+    return 0;
+}
+
+char *strchr(const char *s, char c) {
+    for (; *s; s++) {
+        if (*s == c) {
+            return (char *)s;
+        }
+    }
+    return c == '\0' ? (char *)s : NULL;
+}
+
+void *memcpy(void *dest, const void *src, size_t n) {
+    unsigned char *out = dest;
+    const unsigned char *in = src;
+
+    for (size_t i = 0; i < n; i++) {
+        out[i] = in[i];
+    }
+    return dest;
+}
+
+void *memmove(void *dest, const void *src, size_t n) {
+    unsigned char *out = dest;
+    const unsigned char *in = src;
+
+    if (out <= in) {
+        return memcpy(dest, src, n);
+    }
+    while (n > 0) {
+        n--;
+        out[n] = in[n];
+    }
+    return dest;
+}
+
+void *memset(void *dest, int value, size_t n) {
+    unsigned char *out = dest;
+
+    for (size_t i = 0; i < n; i++) {
+        out[i] = (unsigned char)value;
+    }
+    return dest;
+}
+
+int memcmp(const void *a, const void *b, size_t n) {
+    const unsigned char *x = a;
+    const unsigned char *y = b;
+
+    for (size_t i = 0; i < n; i++) {
+        if (x[i] != y[i]) {
+            return x[i] - y[i];
+        }
+    }
+    return 0;
+}
+
+int parse_uint(const char *text, uint32_t *value) {
+    uint32_t result = 0;
+
+    if (!*text) {
+        return 0;
+    }
+    for (; *text; text++) {
+        uint32_t digit = (uint32_t)(*text - '0');
+        if (*text < '0' || *text > '9' ||
+            result > (0xFFFFFFFFu - digit) / 10) {
+            return 0;
+        }
+        result = result * 10 + digit;
+    }
+    *value = result;
+    return 1;
+}
+
+/* Output is gathered so one fprintf is one write in the common case. */
+struct sink {
+    int fd;
+    uint32_t used;
+    char data[128];
+};
+
+static void sink_flush(struct sink *sink) {
+    if (sink->used > 0) {
+        (void)write_all(sink->fd, sink->data, sink->used);
+        sink->used = 0;
+    }
+}
+
+static void sink_put(struct sink *sink, char c) {
+    if (sink->used == sizeof(sink->data)) {
+        sink_flush(sink);
+    }
+    sink->data[sink->used++] = c;
+}
+
+static void sink_field(struct sink *sink, const char *text, uint32_t length,
+                       uint32_t width, int left) {
+    uint32_t padding = width > length ? width - length : 0;
+
+    for (uint32_t i = 0; !left && i < padding; i++) {
+        sink_put(sink, ' ');
+    }
+    for (uint32_t i = 0; i < length; i++) {
+        sink_put(sink, text[i]);
+    }
+    for (uint32_t i = 0; left && i < padding; i++) {
+        sink_put(sink, ' ');
+    }
+}
+
+static void sink_number(struct sink *sink, uint32_t value, uint32_t base,
+                        int negative, uint32_t width, int left) {
+    char digits[12];
+    uint32_t start = sizeof(digits);
+
+    do {
+        digits[--start] = "0123456789abcdef"[value % base];
+        value /= base;
+    } while (value > 0);
+    if (negative) {
+        digits[--start] = '-';
+    }
+    sink_field(sink, digits + start, sizeof(digits) - start, width, left);
+}
+
+void fprintf(int fd, const char *format, ...) {
+    struct sink sink;
+    va_list args;
+
+    sink.fd = fd;
+    sink.used = 0;
+    va_start(args, format);
+    for (; *format; format++) {
+        uint32_t width = 0;
+        int left = 0;
+
+        if (*format != '%') {
+            sink_put(&sink, *format);
+            continue;
+        }
+        format++;
+        if (*format == '-') {
+            left = 1;
+            format++;
+        }
+        while (*format >= '0' && *format <= '9') {
+            width = width * 10 + (uint32_t)(*format++ - '0');
+        }
+        switch (*format) {
+            case 's': {
+                const char *text = va_arg(args, const char *);
+                sink_field(&sink, text, strlen(text), width, left);
+                break;
+            }
+            case 'c':
+                sink_put(&sink, (char)va_arg(args, int));
+                break;
+            case 'd': {
+                int value = va_arg(args, int);
+                uint32_t size = value < 0 ? 0u - (uint32_t)value :
+                                            (uint32_t)value;
+                sink_number(&sink, size, 10, value < 0, width, left);
+                break;
+            }
+            case 'u':
+                sink_number(&sink, va_arg(args, uint32_t), 10, 0, width, left);
+                break;
+            case 'x':
+                sink_number(&sink, va_arg(args, uint32_t), 16, 0, width, left);
+                break;
+            case '%':
+                sink_put(&sink, '%');
+                break;
+            default:
+                /* A format mistake: show it rather than guess. */
+                sink_put(&sink, '%');
+                if (!*format) {
+                    format--;
+                } else {
+                    sink_put(&sink, *format);
+                }
+                break;
+        }
+    }
+    va_end(args);
+    sink_flush(&sink);
+}
+
+const char *error_text(int error) {
+    switch ((uint32_t)error) {
+        case SYSCALL_EINVAL: return "invalid argument";
+        case SYSCALL_EFAULT: return "bad address";
+        case SYSCALL_EPERM:  return "not permitted";
+        case SYSCALL_ENOSYS: return "not supported";
+        case SYSCALL_ENOENT: return "no such file";
+        case SYSCALL_ENOSPC: return "no space left";
+        case SYSCALL_EIO:    return "input/output error";
+        case SYSCALL_EMFILE: return "too many open files";
+        case SYSCALL_EBADF:  return "bad file descriptor";
+        case SYSCALL_ECHILD: return "no child process";
+        case SYSCALL_ENOMEM: return "out of memory";
+        case SYSCALL_E2BIG:  return "argument list too long";
+        case SYSCALL_EPIPE:  return "broken pipe";
+        case SYSCALL_ESRCH:  return "no such process";
+        case SYSCALL_EBUSY:  return "file is in use";
+        default:             return "unknown error";
+    }
+}
+
+void report(const char *program, const char *subject, int error) {
+    fprintf(STDERR, "%s: %s: %s\n", program, subject, error_text(error));
+}
+
+int make_path(const char *name, char *out, uint32_t size) {
+    uint32_t length = strlen(name);
+    uint32_t start = 0;
+
+    if (name[0] != '/') {
+        if (size == 0) {
+            return 0;
+        }
+        out[start++] = '/';
+    }
+    if (length + 1 > size - start) {
+        return 0;
+    }
+    memcpy(out + start, name, length + 1);
+    return 1;
+}
+
+static uint32_t heap_next;
+static uint32_t heap_limit;
+
+void *alloc(uint32_t size) {
+    uint32_t start;
+
+    if (heap_next == 0) {
+        heap_next = (uint32_t)syscall3(SYS_BRK, 0, 0, 0);
+        heap_limit = heap_next;
+    }
+    if (size == 0 || size > 0xFFFFFFFFu - 15u) {
+        return NULL;
+    }
+    size = (size + 15u) & ~15u;
+    if (size > heap_limit - heap_next) {
+        uint32_t wanted = heap_next + size;
+        if (wanted < heap_next ||
+            (uint32_t)syscall3(SYS_BRK, wanted, 0, 0) != wanted) {
+            return NULL;
+        }
+        heap_limit = wanted;
+    }
+    start = heap_next;
+    heap_next += size;
+    return (void *)start;
+}
