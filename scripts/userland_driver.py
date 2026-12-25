@@ -4,6 +4,7 @@
 Usage: userland_driver.py SCENARIO QEMU IMAGE KERNEL_LOG MONITOR_SOCKET
 """
 
+import os
 import re
 import select
 import socket
@@ -19,15 +20,10 @@ class Failure(Exception):
 
 
 class Machine:
-    def __init__(self, qemu, image, kernel_log, monitor_path):
+    def __init__(self, command, kernel_log, monitor_path):
         self.kernel_log = kernel_log
         self.process = subprocess.Popen(
-            [qemu, "-L", QEMU_BIOS_DIR,
-             "-drive", f"file={image},format=raw", "-m", "512M",
-             "-serial", f"file:{kernel_log}", "-serial", "stdio",
-             "-monitor", f"unix:{monitor_path},server,nowait",
-             "-nic", "none", "-display", "none", "-no-reboot"],
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0)
+            command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0)
         self.monitor_path = monitor_path
         self.monitor = None
 
@@ -90,6 +86,20 @@ class Machine:
         if self.process.poll() is None:
             self.process.kill()
             self.process.wait()
+
+
+def qemu_command(qemu, image, kernel_log, monitor_path):
+    return [qemu, "-L", os.environ["QEMU_BIOS_DIR"],
+            "-drive", f"file={image},format=raw", "-m", "512M",
+            "-serial", f"file:{kernel_log}", "-serial", "stdio",
+            "-monitor", f"unix:{monitor_path},server,nowait",
+            "-nic", "none", "-display", "none", "-no-reboot"]
+
+
+def make_command(qemu, image, kernel_log, _):
+    """The launch the README tells users to type."""
+    return ["make", "--no-print-directory", "run-serial", f"QEMU={qemu}",
+            f"DISK={image}", f"KERNEL_LOG={kernel_log}"]
 
 
 def expect(name, condition, detail=""):
@@ -168,6 +178,16 @@ def scenario_main(machine):
     expect_equal("Ctrl-C stops the foreground job only",
                  machine.run("echo alive"), "alive\n")
 
+    expect_equal("built-in command in a pipe",
+                 machine.run("help | wc").split()[0], "7")
+    machine.run("version > version.txt")
+    expect("built-in command redirected",
+           "OS v" in machine.run("cat version.txt"))
+    machine.run("rm version.txt")
+
+    check_shell_restart(machine)
+    check_terminal_handover(machine)
+
     text = machine.run("usertests", 90)
     expect("usertests", "usertests: all passed" in text and "FAIL" not in text,
            "\n".join(line for line in text.splitlines()
@@ -200,11 +220,92 @@ def scenario_main(machine):
     power_off(machine)
 
 
+def restart_shell(machine, how, keys):
+    machine.send(keys)
+    machine.read_until(b"Shell ready.", 10)
+    machine.read_until(PROMPT, 5)
+    expect_equal(f"new shell works after {how}",
+                 machine.run("echo still here | cat"), "still here\n")
+
+
+def check_shell_restart(machine):
+    for _ in range(2):
+        restart_shell(machine, "exit", b"exit\r")
+        restart_shell(machine, "Ctrl-D", b"\x04")
+    machine.run("sleep 60000 &")
+    restart_shell(machine, "exit with a job left behind", b"exit\r")
+    match = re.search(r"^\s*(\d+) .* sleep$", machine.run("ps"), re.M)
+    expect("the job kept running", match)
+    machine.run(f"kill {match.group(1)}")
+
+    # The shell dies while its foreground job is reading from the terminal. The
+    # job must not stay behind and take the new shell's input.
+    shell = re.search(r"^\s*(\d+) .* sh$", machine.run("ps"), re.M).group(1)
+    restart_shell(machine, "being killed", f"cat | kill {shell}\r".encode())
+    listing = machine.run("ps")
+    expect("its foreground job is gone", " cat\n" not in listing, listing)
+    machine.send(b"\x03")
+    machine.read_until(PROMPT, 5)
+    expect_equal("Ctrl-C at the prompt keeps the new shell",
+                 machine.run("echo alive"), "alive\n")
+
+
+def check_terminal_handover(machine):
+    """A job must own the terminal before it reads, however busy the CPU is."""
+    for _ in range(3):
+        machine.run("crash segments &")
+    for number in range(20):
+        machine.send(b"cat\r")
+        machine.read_until(b"cat\r\n", 10)
+        machine.send(b"line\r")
+        machine.read_until(b"line\r\nline\r\n", 10)
+        machine.send(b"\x04")
+        machine.read_until(b"> ", 10)
+    print("[PASS] 20 foreground readers got their input under load",
+          flush=True)
+    end = time.monotonic() + 30
+    while " crash\n" in machine.run("ps"):
+        if time.monotonic() > end:
+            raise Failure("background jobs did not finish")
+        time.sleep(0.2)
+
+
 def scenario_second_boot(machine):
     boot(machine)
     expect_equal("file survives a reboot", machine.run("cat kept.txt"),
                  "one\ntwo\n")
     machine.run("echo from the guest > guest.txt")
+    power_off(machine)
+
+
+def scenario_write_error(machine):
+    """The last directory entries and the end of /sh cannot be written."""
+    boot(machine)
+    before = free_values(machine)
+    readme = machine.run("cat readme.txt")
+    for command in ("echo x > new.txt", "echo x > readme.txt",
+                    "rm readme.txt", "echo x >> sh"):
+        text = machine.run(command)
+        expect(f"{command!r} reports the error", "input/output error" in text,
+               text)
+    expect_equal("the file is unchanged", machine.run("cat readme.txt"),
+                 readme)
+    expect("the failed file does not exist",
+           "new.txt" not in machine.run("ls"))
+    expect_equal("no space was lost", free_values(machine), before)
+    power_off(machine)
+
+
+def scenario_first_launch(machine):
+    boot(machine)
+    machine.run("echo keep me > mine.txt")
+    power_off(machine)
+
+
+def scenario_next_launch(machine):
+    boot(machine)
+    expect_equal("the guest's file is still there",
+                 machine.run("cat mine.txt"), "keep me\n")
     power_off(machine)
 
 
@@ -230,13 +331,14 @@ SCENARIOS = {
     "main": scenario_main,
     "second-boot": scenario_second_boot,
     "damaged": scenario_damaged,
+    "write-error": scenario_write_error,
+    "first-launch": scenario_first_launch,
+    "next-launch": scenario_next_launch,
 }
 
 if __name__ == "__main__":
-    import os
-
-    QEMU_BIOS_DIR = os.environ["QEMU_BIOS_DIR"]
-    guest = Machine(*sys.argv[2:6])
+    launch = make_command if sys.argv[1].endswith("-launch") else qemu_command
+    guest = Machine(launch(*sys.argv[2:6]), *sys.argv[4:6])
     try:
         SCENARIOS[sys.argv[1]](guest)
     except Failure as error:

@@ -1,0 +1,82 @@
+#!/usr/bin/env bash
+# Files made in the guest must survive ordinary `make run-serial` launches,
+# rebuilds, and `make clean`; only `make reset-disk` may delete them.
+set -u
+
+PATH="${TOOLCHAIN_PATH:-/home/ngocnt/opt/cross/bin:/home/ngocnt/opt/bin}:$PATH"
+
+BUILD_DIR="${BUILD_DIR:-build}"
+OS_IMG="${OS_IMG:-build/os.img}"
+FS_PARTITION_LBA=2048
+QEMU="${QEMU:-qemu-system-i386}"
+QEMU_BIOS_DIR="${QEMU_BIOS_DIR:-}"
+SCRIPTS="$(dirname "$0")"
+source "$SCRIPTS/qemu_runtime.sh"
+
+work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT
+disk="$work/disk.img"
+
+fail() {
+  echo "[FAIL] $*" >&2
+  exit 1
+}
+
+launch() {
+  scenario="$1"
+  TASK_NAME="guest-disk-$scenario"
+  SERIAL_LOG="$BUILD_DIR/serial.guest_disk.log"
+  QEMU_LOG="$BUILD_DIR/qemu.guest_disk.log"
+  qemu_runtime_begin || exit 1
+  timeout 120 python3 "$SCRIPTS/userland_driver.py" "$scenario" \
+    "$QEMU_RUNTIME_QEMU_PATH" "$disk" "$SERIAL_LOG" unused 2>"$QEMU_LOG"
+  status=$?
+  cat "$QEMU_LOG" >&2
+  qemu_runtime_verify "$status" interactive || fail "$scenario failed"
+}
+
+files_hash() {
+  tail -c "+$((FS_PARTITION_LBA * 512 + 1))" "$disk" | sha256sum
+}
+
+echo "=== Testing The Guest Disk ==="
+[ -f "$OS_IMG" ] || fail "$OS_IMG not found; run make all first"
+qemu_runtime_preflight || exit 1
+
+launch first-launch
+launch next-launch
+
+before="$(files_hash)"
+image_time="$(stat -c %y "$OS_IMG")"
+make all >/dev/null || fail "make all failed"
+[ "$(stat -c %y "$OS_IMG")" = "$image_time" ] ||
+  fail "make all rebuilt an image that was up to date"
+make -B all >/dev/null 2>&1 || fail "forced rebuild failed"
+make guest-disk DISK="$disk" || fail "make guest-disk failed"
+[ "$(files_hash)" = "$before" ] || fail "a rebuild changed the guest's files"
+cmp -n "$((FS_PARTITION_LBA * 512))" "$OS_IMG" "$disk" ||
+  fail "the new kernel was not installed"
+echo "[PASS] a rebuild updates the kernel and keeps the files"
+launch next-launch
+
+[ "$(make -n clean | grep -c disk.img)" = 0 ] ||
+  fail "make clean touches the guest disk"
+
+cp "$disk" "$work/other.img"
+truncate -s +512 "$work/other.img"
+before="$(sha256sum < "$work/other.img")"
+if make guest-disk DISK="$work/other.img" >/dev/null 2>&1; then
+  fail "a disk with another layout was accepted"
+fi
+[ "$(sha256sum < "$work/other.img")" = "$before" ] ||
+  fail "a disk with another layout was modified"
+echo "[PASS] a disk with another layout is refused and unchanged"
+
+make reset-disk DISK="$disk" >/dev/null || fail "make reset-disk failed"
+[ ! -e "$disk" ] || fail "make reset-disk kept the disk"
+if make reset-disk DISK="$work" >/dev/null 2>&1 || [ ! -d "$work" ]; then
+  fail "make reset-disk accepted something that is not a disk"
+fi
+echo "[PASS] only make reset-disk deletes the disk"
+
+echo "GUEST_DISK_TEST_OK"

@@ -15,6 +15,11 @@ BOOT_DIR = boot
 KERNEL_DIR = kernel
 USER_DIR = user
 
+# The disk `make run` boots. It lives outside build/ so that neither a build, a
+# test, nor `make clean` can touch it.
+DISK ?= disk.img
+KERNEL_LOG ?= $(BUILD_DIR)/kernel.log
+
 KERNEL_DEFINES ?=
 # Any *_SELFTEST build keeps its root on the ramdisk and skips userland.
 SELFTEST_FLAG = $(if $(findstring _SELFTEST,$(KERNEL_DEFINES)),-DKERNEL_SELFTEST)
@@ -93,7 +98,7 @@ guard-paths:
 	@test "$(STAGE2_RESERVED_SECTORS)" = "32" || { echo "ERROR: STAGE2_RESERVED_SECTORS must be 32"; exit 1; }
 	@test "$(KERNEL_LBA_START)" = "33" || { echo "ERROR: KERNEL_LBA_START must be 33"; exit 1; }
 
-$(KERNEL_DEFINES_STAMP): guard-paths FORCE
+$(KERNEL_DEFINES_STAMP): FORCE | guard-paths
 	@mkdir -p $(BUILD_DIR)
 	@tmp="$(KERNEL_DEFINES_STAMP).tmp"; \
 	printf '%s\n' "$(KERNEL_DEFINES)" > "$$tmp"; \
@@ -103,7 +108,7 @@ $(KERNEL_DEFINES_STAMP): guard-paths FORCE
 		rm "$$tmp"; \
 	fi
 
-$(BOOT_CONFIG): guard-paths $(KERNEL_BIN)
+$(BOOT_CONFIG): $(KERNEL_BIN) | guard-paths
 	@mkdir -p $(BUILD_DIR)
 	@sectors=$$((($$(wc -c < $(KERNEL_BIN)) + 511) / 512)); \
 	if [ "$$sectors" -lt 1 ]; then sectors=1; fi; \
@@ -279,22 +284,28 @@ $(KERNEL_ELF): $(KERNEL_OBJECTS) linker.ld
 $(KERNEL_BIN): $(KERNEL_ELF)
 	$(OBJCOPY) -O binary $< $@
 
-$(OS_IMG): guard-paths $(BOOT_BIN) $(STAGE2_BIN) $(KERNEL_BIN) $(FS_IMG)
+$(OS_IMG): $(BOOT_BIN) $(STAGE2_BIN) $(KERNEL_BIN) $(FS_IMG) | guard-paths
 	dd if=/dev/zero of="$(OS_IMG)" bs=512 count=$(IMAGE_SECTORS) 2>/dev/null
 	dd if="$(BOOT_BIN)" of="$(OS_IMG)" bs=512 count=1 conv=notrunc 2>/dev/null
 	dd if="$(STAGE2_BIN)" of="$(OS_IMG)" bs=512 seek=1 conv=notrunc 2>/dev/null
 	dd if="$(KERNEL_BIN)" of="$(OS_IMG)" bs=512 seek=$(KERNEL_LBA_START) conv=notrunc 2>/dev/null
 	dd if="$(FS_IMG)" of="$(OS_IMG)" bs=512 seek=$(FS_PARTITION_LBA) conv=notrunc 2>/dev/null
 
-run: $(OS_IMG)
-	$(QEMU) -drive file=$<,format=raw -m 512M -no-reboot
+guest-disk: $(OS_IMG)
+	@bash scripts/guest_disk.sh prepare "$(OS_IMG)" "$(DISK)" "$(FS_PARTITION_LBA)"
 
-run-serial: $(OS_IMG)
-	$(QEMU) -drive file=$<,format=raw -m 512M -serial file:$(BUILD_DIR)/kernel.log -serial mon:stdio -display none -no-reboot
+reset-disk:
+	@bash scripts/guest_disk.sh reset "$(DISK)"
+
+run: guest-disk
+	$(QEMU) -drive file="$(DISK)",format=raw -m 512M -no-reboot
+
+run-serial: guest-disk
+	$(QEMU) -drive file="$(DISK)",format=raw -m 512M -serial file:"$(KERNEL_LOG)" -serial mon:stdio -display none -no-reboot
 
 test: test-boot test-shell
 
-test-deep: test-marker-surface test-syscall test-exception test-exception-div0 test-exception-gpf test-exception-pagefault test-scheduler test-paging test-memory test-usermode test-timer test-timer-preemption test-allocator test-address-space test-syscall-negative test-syscall-file test-elf-loader test-process-syscall test-process-lifecycle test-exec-args test-process-fd test-e820-frame test-ramdisk test-vfs test-scheduler-safety test-vm test-ipc test-shell-io test-userland
+test-deep: test-marker-surface test-syscall test-exception test-exception-div0 test-exception-gpf test-exception-pagefault test-scheduler test-paging test-memory test-usermode test-timer test-timer-preemption test-allocator test-address-space test-syscall-negative test-syscall-file test-elf-loader test-process-syscall test-process-lifecycle test-exec-args test-process-fd test-e820-frame test-ramdisk test-vfs test-scheduler-safety test-vm test-ipc test-shell-io test-userland test-simplefs test-guest-disk
 
 test-boot: $(OS_IMG)
 	@bash scripts/boot_test.sh
@@ -438,6 +449,13 @@ test-shell-io:
 test-userland: $(OS_IMG)
 	@bash scripts/userland_test.sh
 
+# Runs kernel/simplefs.c on the host, so it needs neither QEMU nor the image.
+test-simplefs:
+	@bash scripts/simplefs_test.sh
+
+test-guest-disk: $(OS_IMG)
+	@bash scripts/guest_disk_test.sh
+
 clean: guard-paths
 	rm -rf $(BUILD_DIR)
 
@@ -445,4 +463,4 @@ clean: guard-paths
 
 FORCE:
 
-.PHONY: all guard-paths run run-serial test test-deep test-boot test-shell test-marker-surface test-syscall test-exception test-exception-div0 test-exception-gpf test-exception-pagefault test-scheduler test-paging test-memory test-usermode test-timer test-timer-preemption test-allocator test-address-space test-syscall-negative test-syscall-file test-elf-loader test-process-syscall test-process-lifecycle test-exec-args test-process-fd test-e820-frame test-e820 test-ramdisk test-vfs test-scheduler-safety test-vm test-ipc test-red-team test-blue-team test-static-analysis test-qemu-preflight test-red-team-tooling test-meta-loop test-shell-io test-userland clean FORCE
+.PHONY: all guard-paths guest-disk reset-disk run run-serial test test-deep test-boot test-shell test-marker-surface test-syscall test-exception test-exception-div0 test-exception-gpf test-exception-pagefault test-scheduler test-paging test-memory test-usermode test-timer test-timer-preemption test-allocator test-address-space test-syscall-negative test-syscall-file test-elf-loader test-process-syscall test-process-lifecycle test-exec-args test-process-fd test-e820-frame test-e820 test-ramdisk test-vfs test-scheduler-safety test-vm test-ipc test-red-team test-blue-team test-static-analysis test-qemu-preflight test-red-team-tooling test-meta-loop test-shell-io test-userland test-simplefs test-guest-disk clean FORCE
