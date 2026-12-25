@@ -56,8 +56,12 @@ Type `help` for the commands and `poweroff` to leave.
 Your files live in `disk.img`, which the first launch creates. Later launches
 update the boot code and kernel on it and leave its programs and files alone, so
 after changing something in `user/` you need `make reset-disk`. That deletes the
-disk **with all your files**; nothing else does. Use `DISK=other.img` for a
-second disk.
+disk **with all your files**; no other `make` command does. Use `DISK=other.img`
+for a second disk.
+
+`DISK` must end in `.img`, be a regular file or not exist yet, and lie in an
+existing directory outside `build/`, because `make clean` deletes everything in
+there. Links are followed first, so a link into `build/` is refused too.
 
 The tests require QEMU 4.2.1 and check its firmware files:
 

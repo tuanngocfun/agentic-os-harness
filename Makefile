@@ -16,7 +16,7 @@ KERNEL_DIR = kernel
 USER_DIR = user
 
 # The disk `make run` boots. It lives outside build/ so that neither a build, a
-# test, nor `make clean` can touch it.
+# test, nor `make clean` can touch it; scripts/guest_disk.sh enforces that.
 DISK ?= disk.img
 KERNEL_LOG ?= $(BUILD_DIR)/kernel.log
 
@@ -294,8 +294,8 @@ $(OS_IMG): $(BOOT_BIN) $(STAGE2_BIN) $(KERNEL_BIN) $(FS_IMG) | guard-paths
 guest-disk: $(OS_IMG)
 	@bash scripts/guest_disk.sh prepare "$(OS_IMG)" "$(DISK)" "$(FS_PARTITION_LBA)"
 
-reset-disk:
-	@bash scripts/guest_disk.sh reset "$(DISK)"
+reset-disk: guard-paths
+	@bash scripts/guest_disk.sh reset "$(BUILD_DIR)" "$(DISK)"
 
 run: guest-disk
 	$(QEMU) -drive file="$(DISK)",format=raw -m 512M -no-reboot

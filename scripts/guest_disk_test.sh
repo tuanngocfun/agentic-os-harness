@@ -14,7 +14,8 @@ SCRIPTS="$(dirname "$0")"
 source "$SCRIPTS/qemu_runtime.sh"
 
 work="$(mktemp -d)"
-trap 'rm -rf "$work"' EXIT
+inside=""
+trap 'rm -rf "$work" ${inside:+"$inside"}' EXIT
 disk="$work/disk.img"
 
 fail() {
@@ -61,6 +62,37 @@ launch next-launch
 
 [ "$(make -n clean | grep -c disk.img)" = 0 ] ||
   fail "make clean touches the guest disk"
+
+# Every spelling of a path in the build directory must be refused before
+# anything is created, changed, or deleted.
+inside="$(mktemp -d "$BUILD_DIR/guest-disk-test.XXXXXX")" ||
+  fail "cannot create a directory in $BUILD_DIR"
+cp "$disk" "$inside/x.img" || fail "cannot copy the disk"
+name="${inside##*/}"
+ln -s "$PWD/$inside" "$work/dir"
+ln -s "$PWD/$inside/x.img" "$work/file.img"
+ln -s "$PWD/$inside/new.img" "$work/new.img"
+before="$(sha256sum < "$disk")"
+for path in "$inside/x.img" "./$inside/x.img" "$PWD/$inside/x.img" \
+  "$BUILD_DIR/../$inside/x.img" "$BUILD_DIR/missing/../$name/x.img" \
+  "$work/dir/x.img" "$work/file.img" "$inside/new.img" "$work/dir/new.img" \
+  "$work/new.img" "$inside/missing/new.img"; do
+  for target in guest-disk reset-disk; do
+    if make "$target" DISK="$path" >"$work/output" 2>&1; then
+      fail "make $target accepted $path"
+    fi
+    grep -q "inside the build directory" "$work/output" ||
+      fail "make $target DISK=$path: $(cat "$work/output")"
+  done
+done
+[ "$(ls -A "$inside")" = x.img ] && [ -L "$work/file.img" ] &&
+  [ -L "$work/new.img" ] && [ "$(sha256sum < "$inside/x.img")" = "$before" ] ||
+  fail "refusing a disk in $BUILD_DIR changed something"
+if make guest-disk DISK="$work/missing/new.img" >/dev/null 2>&1 ||
+   [ -e "$work/missing" ]; then
+  fail "a disk in a missing directory was accepted"
+fi
+echo "[PASS] a disk in the build directory is refused and unchanged"
 
 cp "$disk" "$work/other.img"
 truncate -s +512 "$work/other.img"
