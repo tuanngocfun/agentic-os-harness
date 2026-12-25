@@ -154,6 +154,8 @@ static void redirect(const char *name, uint32_t flags, int target, int append) {
     }
 }
 
+static int run_builtin(const struct stage *stage);
+
 static __attribute__((noreturn)) void run_stage(const struct stage *stage) {
     char path[PATH_SIZE];
     int error = (int)SYSCALL_ENOENT;
@@ -165,6 +167,9 @@ static __attribute__((noreturn)) void run_stage(const struct stage *stage) {
         redirect(stage->output,
                  O_WRONLY | O_CREAT | (stage->append ? 0 : O_TRUNC), STDOUT,
                  stage->append);
+    }
+    if (run_builtin(stage)) {
+        exit(0);
     }
     if (make_path(stage->argv[0], path, sizeof(path))) {
         error = exec(path, stage->argv);
@@ -194,11 +199,33 @@ static void describe_end(const char *name, uint32_t status) {
     }
 }
 
+/*
+ * The first process of a foreground job waits at the gate until the job owns
+ * the terminal, because reading from it earlier fails. The gate is a pipe that
+ * nobody writes to: closing it lets the reader through.
+ */
+static void wait_at_gate(int gate[2]) {
+    char unused;
+
+    (void)close(gate[1]);
+    (void)read(gate[0], &unused, 1);
+    (void)close(gate[0]);
+}
+
 static void run_pipeline(const struct pipeline *pipeline) {
     int pids[MAX_STAGES];
+    int gate[2] = {-1, -1};
     int started = 0;
     int group = 0;
     int previous_read = -1;
+
+    if (!pipeline->background) {
+        int error = pipe(gate);
+        if (error < 0) {
+            report("sh", "pipe", error);
+            return;
+        }
+    }
 
     for (int i = 0; i < pipeline->count; i++) {
         int fds[2] = {-1, -1};
@@ -216,6 +243,9 @@ static void run_pipeline(const struct pipeline *pipeline) {
         if (pid == 0) {
             /* Parent and child both set the group, so neither can be late. */
             (void)setpgid(0, group);
+            if (gate[0] >= 0) {
+                wait_at_gate(gate);
+            }
             if (previous_read >= 0) {
                 (void)dup2(previous_read, STDIN);
                 (void)close(previous_read);
@@ -236,15 +266,21 @@ static void run_pipeline(const struct pipeline *pipeline) {
         }
         if (pid < 0) {
             report("sh", "fork", pid);
+            if (gate[0] >= 0) {
+                (void)close(gate[0]);
+                (void)close(gate[1]);
+            }
             break;
         }
         if (group == 0) {
             group = pid;
         }
         (void)setpgid(pid, group);
-        /* Hand over the terminal at once, before the job reads from it. */
-        if (started == 0 && !pipeline->background) {
+        if (gate[0] >= 0) {
             (void)tcsetpgrp(group);
+            (void)close(gate[0]);
+            (void)close(gate[1]);
+            gate[0] = -1;
         }
         pids[started++] = pid;
     }
@@ -286,7 +322,7 @@ static void print_help(void) {
            "Tests: usertests, crash\n");
 }
 
-/* Commands that must run in the shell itself. Returns 0 if it is not one. */
+/* Commands without a program file. Returns 0 if it is not one. */
 static int run_builtin(const struct stage *stage) {
     const char *name = stage->argv[0];
 

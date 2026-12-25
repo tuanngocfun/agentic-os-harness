@@ -253,8 +253,17 @@ struct sink {
 
 static void sink_flush(struct sink *sink) {
     if (sink->used > 0) {
-        (void)write_all(sink->fd, sink->data, sink->used);
+        int error = write_all(sink->fd, sink->data, sink->used);
+
         sink->used = 0;
+        /* Lost output must not look like success. */
+        if (error < 0 && sink->fd == STDOUT) {
+            /* The reader of a pipe is allowed to stop early. */
+            if ((uint32_t)error != SYSCALL_EPIPE) {
+                fprintf(STDERR, "write error: %s\n", error_text(error));
+            }
+            exit(1);
+        }
     }
 }
 

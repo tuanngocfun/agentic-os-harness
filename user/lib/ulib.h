@@ -73,6 +73,7 @@ int parse_uint(const char *text, uint32_t *value);
  * Supports %s %c %d %u %x %% with an optional '-' and width. No format
  * attribute: uint32_t is unsigned long on this target, which would demand %lu.
  */
+/* Ends the program with status 1 when standard output cannot be written. */
 void fprintf(int fd, const char *format, ...);
 #define printf(...) fprintf(STDOUT, __VA_ARGS__)
 
