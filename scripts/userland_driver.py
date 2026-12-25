@@ -293,9 +293,10 @@ def check_terminal_handover(machine):
 
 def check_shell_input(machine):
     # Ctrl-D hands over the line so far. Ctrl-C must still cancel all of it.
+    # The space makes the name complete whatever is added to the line.
     machine.run("echo precious > victim")
-    machine.send(b"rm victim")
-    machine.read_until(b"rm victim", 5)
+    machine.send(b"rm victim ")
+    machine.read_until(b"rm victim ", 5)
     machine.send(b"\x04")
     time.sleep(0.2)
     machine.send(b"\x03")
@@ -493,9 +494,15 @@ SCENARIOS = {
     "next-launch": scenario_next_launch,
 }
 
+
+def end_by_signal(number, _):
+    """Exit through close(). `timeout` may signal twice; do not disturb that."""
+    signal.signal(number, signal.SIG_IGN)
+    sys.exit(1)
+
+
 if __name__ == "__main__":
-    # `timeout` sends this; exit through `finally` below.
-    signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))
+    signal.signal(signal.SIGTERM, end_by_signal)
     launch = make_command if sys.argv[1].endswith("-launch") else qemu_command
     guest = Machine(launch(*sys.argv[2:6]), *sys.argv[4:6])
     try:
