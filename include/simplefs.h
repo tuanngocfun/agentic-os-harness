@@ -24,6 +24,11 @@ int simplefs_mount(struct block_device *dev);
 int simplefs_open(const char *path, uint32_t flags, struct simplefs_file_info *out);
 int simplefs_read(const char *path, uint32_t offset, void *buffer, uint32_t count);
 int simplefs_write(const char *path, uint32_t offset, const void *buffer, uint32_t count);
+int simplefs_unlink(const char *path);
+/* Directory slot `index`; an unused slot succeeds with an empty name. */
+int simplefs_entry_at(uint32_t index, char *name_out,
+                      struct simplefs_file_info *out);
+void simplefs_usage(uint32_t *total_sectors, uint32_t *free_sectors);
 int simplefs_stat(const char *path, struct simplefs_file_info *out);
 
 #endif

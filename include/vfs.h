@@ -22,6 +22,11 @@
 #define VFS_EMFILE  -5
 #define VFS_EBADF   -6
 #define VFS_EEXIST  -7
+#define VFS_EBUSY   -8
+
+#define VFS_SEEK_SET 0
+#define VFS_SEEK_CUR 1
+#define VFS_SEEK_END 2
 
 struct vfs_stat {
     uint32_t size;
@@ -40,5 +45,12 @@ int vfs_retain(int fd);
 int vfs_close(int fd);
 void vfs_close_all(void);
 int vfs_stat(const char *path, struct vfs_stat *out);
+/* New offset, or a negative error. Seeking past the end is rejected. */
+int vfs_seek(int fd, int32_t offset, uint32_t whence);
+/* Refuses with VFS_EBUSY while any descriptor still refers to the file. */
+int vfs_unlink(const char *path);
+/* Directory slot `index`; ENOENT marks the end, an empty name an unused slot. */
+int vfs_readdir(uint32_t index, char *name_out, struct vfs_stat *out);
+void vfs_usage(uint32_t *total_sectors, uint32_t *free_sectors);
 
 #endif

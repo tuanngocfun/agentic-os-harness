@@ -44,7 +44,8 @@ static uint32_t simplefs_sectors_for_bytes(uint32_t bytes) {
     if (bytes == 0) {
         return 0;
     }
-    return (bytes + SECTOR_SIZE - 1) / SECTOR_SIZE;
+    /* Written this way so sizes close to 4 GiB cannot wrap to zero sectors. */
+    return (bytes - 1) / SECTOR_SIZE + 1;
 }
 
 static int simplefs_validate_dev(struct block_device *dev) {
@@ -108,6 +109,21 @@ static void simplefs_mark_run_free(uint32_t start, uint32_t count) {
     }
 }
 
+/* Directory entries come from disk, so nothing in them can be trusted yet. */
+static int simplefs_entry_valid(const struct simplefs_dir_entry *entry) {
+    uint32_t length = 0;
+
+    while (length < SIMPLEFS_NAME_MAX && entry->name[length]) {
+        if (entry->name[length] == '/') {
+            return 0;
+        }
+        length++;
+    }
+    return length > 0 && length < SIMPLEFS_NAME_MAX &&
+           simplefs_sectors_for_bytes(entry->size_bytes) <=
+               entry->allocated_sectors;
+}
+
 static int simplefs_rebuild_allocation_map(void) {
     struct simplefs_dir_entry entry;
     uint32_t high_water = SIMPLEFS_DATA_START;
@@ -122,7 +138,13 @@ static int simplefs_rebuild_allocation_map(void) {
         if (status != VFS_SUCCESS) {
             return status;
         }
-        if (!entry.used || entry.allocated_sectors == 0) {
+        if (!entry.used) {
+            continue;
+        }
+        if (!simplefs_entry_valid(&entry)) {
+            return VFS_EIO;
+        }
+        if (entry.allocated_sectors == 0) {
             continue;
         }
         if (entry.start_sector < SIMPLEFS_DATA_START ||
@@ -348,6 +370,34 @@ static int simplefs_copy_file_data(const struct simplefs_dir_entry *entry, uint3
     return VFS_SUCCESS;
 }
 
+/* Grow a file without moving it when the sectors right after it are free. */
+static int simplefs_extend_in_place(struct simplefs_dir_entry *entry,
+                                    uint32_t required_sectors) {
+    uint32_t tail = entry->start_sector + entry->allocated_sectors;
+    uint32_t extra = required_sectors - entry->allocated_sectors;
+    int status;
+
+    if (entry->allocated_sectors == 0 || tail >= simplefs_sb.total_sectors ||
+        extra > simplefs_sb.total_sectors - tail) {
+        return VFS_ENOSPC;
+    }
+    for (uint32_t i = 0; i < extra; i++) {
+        if (simplefs_sector_is_used(tail + i)) {
+            return VFS_ENOSPC;
+        }
+    }
+
+    status = simplefs_zero_run(tail, extra);
+    if (status != VFS_SUCCESS) {
+        return status;
+    }
+    status = simplefs_mark_run_used(tail, extra);
+    if (status == VFS_SUCCESS) {
+        entry->allocated_sectors = required_sectors;
+    }
+    return status;
+}
+
 static int simplefs_ensure_capacity(struct simplefs_dir_entry *entry, uint32_t required_sectors) {
     uint32_t new_start;
     int status;
@@ -356,21 +406,24 @@ static int simplefs_ensure_capacity(struct simplefs_dir_entry *entry, uint32_t r
         return VFS_SUCCESS;
     }
 
+    status = simplefs_extend_in_place(entry, required_sectors);
+    if (status != VFS_ENOSPC) {
+        return status;
+    }
+
     status = simplefs_allocate_sectors(required_sectors, &new_start);
     if (status != VFS_SUCCESS) {
         return status;
     }
 
     status = simplefs_zero_run(new_start, required_sectors);
-    if (status != VFS_SUCCESS) {
-        return status;
-    }
-
-    if (entry->size_bytes > 0 && entry->allocated_sectors > 0) {
+    if (status == VFS_SUCCESS && entry->size_bytes > 0 &&
+        entry->allocated_sectors > 0) {
         status = simplefs_copy_file_data(entry, new_start);
-        if (status != VFS_SUCCESS) {
-            return status;
-        }
+    }
+    if (status != VFS_SUCCESS) {
+        simplefs_mark_run_free(new_start, required_sectors);
+        return status;
     }
 
     entry->start_sector = new_start;
@@ -632,14 +685,16 @@ int simplefs_write(const char *path, uint32_t offset, const void *buffer, uint32
 
         if (chunk != SECTOR_SIZE) {
             if (simplefs_dev->read_sector(simplefs_dev, entry.start_sector + sector_index, sector) != BLKDEV_SUCCESS) {
-                return VFS_EIO;
+                status = VFS_EIO;
+                goto release_new_sectors;
             }
         }
 
         memcpy(sector + sector_offset, in + done, chunk);
 
         if (simplefs_dev->write_sector(simplefs_dev, entry.start_sector + sector_index, sector) != BLKDEV_SUCCESS) {
-            return VFS_EIO;
+            status = VFS_EIO;
+            goto release_new_sectors;
         }
 
         done += chunk;
@@ -648,7 +703,7 @@ int simplefs_write(const char *path, uint32_t offset, const void *buffer, uint32
     entry.size_bytes = new_size;
     status = simplefs_write_entry(index, &entry);
     if (status != VFS_SUCCESS) {
-        return status;
+        goto release_new_sectors;
     }
 
     if (old_allocated_sectors > 0 && entry.start_sector != old_start_sector) {
@@ -656,6 +711,16 @@ int simplefs_write(const char *path, uint32_t offset, const void *buffer, uint32
     }
 
     return (int)done;
+
+release_new_sectors:
+    /* The directory still points at the old extent, so only undo our growth. */
+    if (entry.start_sector != old_start_sector) {
+        simplefs_mark_run_free(entry.start_sector, entry.allocated_sectors);
+    } else {
+        simplefs_mark_run_free(old_start_sector + old_allocated_sectors,
+                               entry.allocated_sectors - old_allocated_sectors);
+    }
+    return status;
 }
 
 int simplefs_stat(const char *path, struct simplefs_file_info *out) {
@@ -686,4 +751,78 @@ int simplefs_stat(const char *path, struct simplefs_file_info *out) {
     out->allocated_sectors = entry.allocated_sectors;
     out->flags = entry.flags;
     return VFS_SUCCESS;
+}
+
+int simplefs_unlink(const char *path) {
+    char name[SIMPLEFS_NAME_MAX];
+    struct simplefs_dir_entry entry;
+    struct simplefs_dir_entry empty;
+    uint32_t index;
+    int status;
+
+    if (!simplefs_mounted) {
+        return VFS_EIO;
+    }
+    status = simplefs_normalize_path(path, name);
+    if (status != VFS_SUCCESS) {
+        return status;
+    }
+    status = simplefs_find_entry(name, &index, &entry);
+    if (status != VFS_SUCCESS) {
+        return status;
+    }
+
+    memset(&empty, 0, sizeof(empty));
+    status = simplefs_write_entry(index, &empty);
+    if (status != VFS_SUCCESS) {
+        return status;
+    }
+    simplefs_mark_run_free(entry.start_sector, entry.allocated_sectors);
+    return VFS_SUCCESS;
+}
+
+int simplefs_entry_at(uint32_t index, char *name_out,
+                      struct simplefs_file_info *out) {
+    struct simplefs_dir_entry entry;
+    int status;
+
+    if (!simplefs_mounted) {
+        return VFS_EIO;
+    }
+    if (!name_out || !out) {
+        return VFS_EINVAL;
+    }
+    if (index >= SIMPLEFS_MAX_FILES) {
+        return VFS_ENOENT;
+    }
+    status = simplefs_read_entry(index, &entry);
+    if (status != VFS_SUCCESS) {
+        return status;
+    }
+
+    name_out[0] = '\0';
+    memset(out, 0, sizeof(*out));
+    if (entry.used) {
+        simplefs_copy_name(name_out, entry.name);
+        out->start_sector = entry.start_sector;
+        out->size = entry.size_bytes;
+        out->allocated_sectors = entry.allocated_sectors;
+        out->flags = entry.flags;
+    }
+    return VFS_SUCCESS;
+}
+
+void simplefs_usage(uint32_t *total_sectors, uint32_t *free_sectors) {
+    uint32_t free_count = 0;
+
+    if (simplefs_mounted) {
+        for (uint32_t i = SIMPLEFS_DATA_START; i < simplefs_sb.total_sectors;
+             i++) {
+            if (!simplefs_sector_is_used(i)) {
+                free_count++;
+            }
+        }
+    }
+    *total_sectors = simplefs_mounted ? simplefs_sb.total_sectors : 0;
+    *free_sectors = free_count;
 }

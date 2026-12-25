@@ -245,3 +245,97 @@ int vfs_stat(const char *path, struct vfs_stat *out) {
     out->flags = info.flags;
     return VFS_SUCCESS;
 }
+
+int vfs_seek(int fd, int32_t offset, uint32_t whence) {
+    struct simplefs_file_info info;
+    uint32_t base;
+    uint32_t distance;
+    uint32_t target;
+    int status;
+
+    if (!vfs_fd_valid(fd)) {
+        return VFS_EBADF;
+    }
+    status = simplefs_stat(vfs_open_files[fd].path, &info);
+    if (status != VFS_SUCCESS) {
+        return status;
+    }
+
+    switch (whence) {
+        case VFS_SEEK_SET:
+            base = 0;
+            break;
+        case VFS_SEEK_CUR:
+            base = vfs_open_files[fd].offset;
+            break;
+        case VFS_SEEK_END:
+            base = info.size;
+            break;
+        default:
+            return VFS_EINVAL;
+    }
+
+    if (offset < 0) {
+        distance = 0u - (uint32_t)offset;
+        if (distance > base) {
+            return VFS_EINVAL;
+        }
+        target = base - distance;
+    } else {
+        target = base + (uint32_t)offset;
+        if (target < base) {
+            return VFS_EINVAL;
+        }
+    }
+    if (target > info.size) {
+        return VFS_EINVAL;
+    }
+    vfs_open_files[fd].offset = target;
+    return (int)target;
+}
+
+int vfs_unlink(const char *path) {
+    char path_copy[VFS_MAX_PATH];
+    int status;
+
+    if (!vfs_mounted) {
+        return VFS_EIO;
+    }
+    status = vfs_copy_path(path, path_copy);
+    if (status != VFS_SUCCESS) {
+        return status;
+    }
+    /* Open files are tracked by path, so removing one would dangle them. */
+    for (int i = 0; i < VFS_MAX_OPEN_FILES; i++) {
+        if (vfs_open_files[i].used &&
+            strcmp(vfs_open_files[i].path, path_copy) == 0) {
+            return VFS_EBUSY;
+        }
+    }
+    return simplefs_unlink(path_copy);
+}
+
+int vfs_readdir(uint32_t index, char *name_out, struct vfs_stat *out) {
+    struct simplefs_file_info info;
+    int status;
+
+    if (!vfs_mounted) {
+        return VFS_EIO;
+    }
+    if (!name_out || !out) {
+        return VFS_EINVAL;
+    }
+    status = simplefs_entry_at(index, name_out, &info);
+    if (status != VFS_SUCCESS) {
+        return status;
+    }
+    out->size = info.size;
+    out->start_sector = info.start_sector;
+    out->allocated_sectors = info.allocated_sectors;
+    out->flags = info.flags;
+    return VFS_SUCCESS;
+}
+
+void vfs_usage(uint32_t *total_sectors, uint32_t *free_sectors) {
+    simplefs_usage(total_sectors, free_sectors);
+}
