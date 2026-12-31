@@ -12,12 +12,24 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 120
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           # One test looks for an old weakness in the history.
           fetch-depth: 0
+          persist-credentials: false
       - name: Build the scanner image
         run: docker build -f .oss-scanner/Dockerfile -t agentic-os .
+      - name: Record the guest image and Debian builder inventory offline
+        run: >
+          docker run --rm --network none --cap-drop ALL
+          --security-opt no-new-privileges agentic-os
+          python3 -B tools/build_inventory.py --debian-packages > os.cdx.json
+      - name: Keep the inventory with the tested revision
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: os-inventory-${{ github.sha }}
+          path: os.cdx.json
+          if-no-files-found: error
       - name: Run every test offline
         run: >
           docker run --rm --network none --cap-drop ALL

@@ -322,7 +322,15 @@ run-serial: guest-disk
 
 test: test-boot test-shell
 
-test-deep: test-marker-surface test-syscall test-exception test-exception-div0 test-exception-gpf test-exception-pagefault test-scheduler test-paging test-memory test-usermode test-timer test-timer-preemption test-allocator test-address-space test-syscall-negative test-syscall-file test-elf-loader test-process-syscall test-process-lifecycle test-exec-args test-process-fd test-e820-frame test-ramdisk test-vfs test-scheduler-safety test-vm test-ipc test-shell-io test-userland test-simplefs test-guest-disk
+test-deep: test-foundations test-marker-surface test-syscall test-exception test-exception-div0 test-exception-gpf test-exception-pagefault test-scheduler test-paging test-memory test-usermode test-timer test-timer-preemption test-allocator test-address-space test-syscall-negative test-syscall-file test-elf-loader test-process-syscall test-process-lifecycle test-exec-args test-process-fd test-e820-frame test-ramdisk test-vfs test-scheduler-safety test-vm test-ipc test-shell-io test-userland test-simplefs test-guest-disk
+
+.PHONY: inventory test-foundations
+inventory: all
+	@python3 -B tools/build_inventory.py > build/os.cdx.json.tmp && mv build/os.cdx.json.tmp build/os.cdx.json
+
+test-foundations: inventory
+	@python3 -B scripts/foundations_test.py
+	@python3 -B tools/rank_designs.py
 
 test-boot: $(OS_IMG)
 	@bash scripts/boot_test.sh
