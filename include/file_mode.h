@@ -1,0 +1,21 @@
+#ifndef FILE_MODE_H
+#define FILE_MODE_H
+
+#include <stdint.h>
+
+/*
+ * Directory flags keep their old size. Untagged entries, including boot
+ * programs in earlier SimpleFS images, belong to root with mode 0755.
+ */
+#define FILE_UID_MAX 65535u
+#define FILE_MODE_TAG 0x80000000u
+
+static inline uint32_t FILE_UID(uint32_t flags) {
+    return (flags & FILE_MODE_TAG) ? (flags >> 9) & FILE_UID_MAX : 0;
+}
+
+static inline uint32_t FILE_MODE(uint32_t flags) {
+    return (flags & FILE_MODE_TAG) ? flags & 0777u : 0755u;
+}
+
+#endif

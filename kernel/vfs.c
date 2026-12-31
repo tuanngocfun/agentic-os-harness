@@ -113,6 +113,10 @@ int vfs_mount(void) {
 }
 
 int vfs_open(const char *path, uint32_t flags) {
+    return vfs_open_as(path, flags, 0);
+}
+
+int vfs_open_as(const char *path, uint32_t flags, uint32_t uid) {
     struct simplefs_file_info info;
     int fd;
     int status;
@@ -136,7 +140,7 @@ int vfs_open(const char *path, uint32_t flags) {
         return fd;
     }
 
-    status = simplefs_open(path_copy, flags, &info);
+    status = simplefs_open_as(path_copy, flags, uid, &info);
     if (status != VFS_SUCCESS) {
         return status;
     }
@@ -314,18 +318,35 @@ static int vfs_check_target(const char *path, char *path_copy) {
     return VFS_SUCCESS;
 }
 
+int vfs_check_exec(const char *path, uint32_t uid) {
+    return vfs_mounted ? simplefs_check_exec(path, uid) : VFS_EIO;
+}
+
+int vfs_chmod(const char *path, uint32_t mode, uint32_t uid) {
+    return vfs_mounted ? simplefs_chmod(path, mode, uid) : VFS_EIO;
+}
+
 int vfs_unlink(const char *path) {
+    return vfs_unlink_as(path, 0);
+}
+
+int vfs_unlink_as(const char *path, uint32_t uid) {
     char path_copy[VFS_MAX_PATH];
     int status = vfs_check_target(path, path_copy);
 
-    return status == VFS_SUCCESS ? simplefs_unlink(path_copy) : status;
+    return status == VFS_SUCCESS ? simplefs_unlink_as(path_copy, uid) : status;
 }
 
 int vfs_copyfile(const char *source, const char *target) {
+    return vfs_copyfile_as(source, target, 0);
+}
+
+int vfs_copyfile_as(const char *source, const char *target, uint32_t uid) {
     char path_copy[VFS_MAX_PATH];
     int status = vfs_check_target(target, path_copy);
 
-    return status == VFS_SUCCESS ? simplefs_copyfile(source, path_copy) : status;
+    return status == VFS_SUCCESS ? simplefs_copyfile_as(source, path_copy, uid) :
+                                   status;
 }
 
 int vfs_readdir(uint32_t index, char *name_out, struct vfs_stat *out) {

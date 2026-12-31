@@ -2,6 +2,7 @@
 #define VFS_H
 
 #include "blkdev.h"
+#include "file_mode.h"
 #include <stdint.h>
 
 #define VFS_MAX_OPEN_FILES 16
@@ -23,6 +24,7 @@
 #define VFS_EBADF   -6
 #define VFS_EEXIST  -7
 #define VFS_EBUSY   -8
+#define VFS_EPERM   -9
 
 #define VFS_SEEK_SET 0
 #define VFS_SEEK_CUR 1
@@ -38,7 +40,11 @@ struct vfs_stat {
 int vfs_init(struct block_device *dev);
 int vfs_format(void);
 int vfs_mount(void);
+/* The unqualified calls run as root. Pass the caller's uid for user paths. */
 int vfs_open(const char *path, uint32_t flags);
+int vfs_open_as(const char *path, uint32_t flags, uint32_t uid);
+int vfs_check_exec(const char *path, uint32_t uid);
+int vfs_chmod(const char *path, uint32_t mode, uint32_t uid);
 int vfs_read(int fd, void *buffer, uint32_t count);
 int vfs_write(int fd, const void *buffer, uint32_t count);
 int vfs_retain(int fd);
@@ -49,8 +55,10 @@ int vfs_stat(const char *path, struct vfs_stat *out);
 int vfs_seek(int fd, int32_t offset, uint32_t whence);
 /* Refuses with VFS_EBUSY while any descriptor still refers to the file. */
 int vfs_unlink(const char *path);
+int vfs_unlink_as(const char *path, uint32_t uid);
 /* Replacing a file in use would redirect descriptors tracked by path. */
 int vfs_copyfile(const char *source, const char *target);
+int vfs_copyfile_as(const char *source, const char *target, uint32_t uid);
 /* Directory slot `index`; ENOENT marks the end, an empty name an unused slot. */
 int vfs_readdir(uint32_t index, char *name_out, struct vfs_stat *out);
 void vfs_usage(uint32_t *total_sectors, uint32_t *free_sectors);

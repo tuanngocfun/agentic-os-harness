@@ -70,6 +70,8 @@ static uint32_t syscall_from_vfs_status(int status) {
             return SYSCALL_EEXIST;
         case VFS_EBUSY:
             return SYSCALL_EBUSY;
+        case VFS_EPERM:
+            return SYSCALL_EPERM;
         default:
             return SYSCALL_EIO;
     }
@@ -383,6 +385,9 @@ static uint32_t syscall_exec(uint32_t path_ptr,
         status = exec_copy_vector(vectors, envp_ptr, 1);
     }
     if (status == SYSCALL_SUCCESS) {
+        status = syscall_from_vfs_status(vfs_check_exec(kernel_path, current->uid));
+    }
+    if (status == SYSCALL_SUCCESS) {
         status = exec_load_image(kernel_path, vectors, &image);
     }
     kfree(vectors);
@@ -442,12 +447,12 @@ static uint32_t syscall_open(uint32_t path_ptr, uint32_t flags, uint32_t caller_
         return SYSCALL_EFAULT;
     }
 
-    /* vfs_open() may create or empty the file, so nothing may fail after it. */
+    /* Opening may create or empty the file, so reserve capacity first. */
     status = process_fd_find_free(current);
     if (status < 0) {
         return syscall_from_vfs_status(status);
     }
-    status = vfs_open(path, vfs_flags);
+    status = vfs_open_as(path, vfs_flags, current->uid);
     if (status < 0) {
         return syscall_from_vfs_status(status);
     }
@@ -663,7 +668,8 @@ static uint32_t syscall_readdir(uint32_t index, uint32_t entry_ptr) {
         SYSCALL_SUCCESS : SYSCALL_EFAULT;
 }
 
-static uint32_t syscall_copyfile(uint32_t source_ptr, uint32_t target_ptr) {
+static uint32_t syscall_copyfile(uint32_t source_ptr, uint32_t target_ptr,
+                                 uint32_t uid) {
     char source[VFS_MAX_PATH];
     char target[VFS_MAX_PATH];
 
@@ -671,16 +677,25 @@ static uint32_t syscall_copyfile(uint32_t source_ptr, uint32_t target_ptr) {
         syscall_copy_user_string(target, target_ptr, sizeof(target)) != VFS_SUCCESS) {
         return SYSCALL_EFAULT;
     }
-    return syscall_from_vfs_status(vfs_copyfile(source, target));
+    return syscall_from_vfs_status(vfs_copyfile_as(source, target, uid));
 }
 
-static uint32_t syscall_unlink(uint32_t path_ptr) {
+static uint32_t syscall_unlink(uint32_t path_ptr, uint32_t uid) {
     char path[VFS_MAX_PATH];
 
     if (syscall_copy_user_string(path, path_ptr, sizeof(path)) != VFS_SUCCESS) {
         return SYSCALL_EFAULT;
     }
-    return syscall_from_vfs_status(vfs_unlink(path));
+    return syscall_from_vfs_status(vfs_unlink_as(path, uid));
+}
+
+static uint32_t syscall_chmod(uint32_t path_ptr, uint32_t mode, uint32_t uid) {
+    char path[VFS_MAX_PATH];
+
+    if (syscall_copy_user_string(path, path_ptr, sizeof(path)) != VFS_SUCCESS) {
+        return SYSCALL_EFAULT;
+    }
+    return syscall_from_vfs_status(vfs_chmod(path, mode, uid));
 }
 
 static uint32_t syscall_lseek(const struct process *current, uint32_t fd,
@@ -844,11 +859,24 @@ static uint32_t syscall_userland(uint32_t syscall_num, uint32_t arg1,
         case SYS_READDIR:
             return syscall_readdir(arg1, arg2);
         case SYS_UNLINK:
-            return syscall_unlink(arg1);
+            return syscall_unlink(arg1, current->uid);
         case SYS_COPYFILE:
-            return syscall_copyfile(arg1, arg2);
+            return syscall_copyfile(arg1, arg2, current->uid);
         case SYS_POLL:
             return syscall_poll(current, arg1, arg2, (int32_t)arg3, control);
+        case SYS_CHMOD:
+            return syscall_chmod(arg1, arg2, current->uid);
+        case SYS_GETUID:
+            return current->uid;
+        case SYS_SETUID:
+            if (arg1 > FILE_UID_MAX) {
+                return SYSCALL_EINVAL;
+            }
+            if (current->uid != 0 && current->uid != arg1) {
+                return SYSCALL_EPERM;
+            }
+            current->uid = arg1;
+            return SYSCALL_SUCCESS;
         case SYS_SLEEP:
             return syscall_sleep(current, arg1, control);
         case SYS_YIELD:
@@ -865,6 +893,9 @@ static uint32_t syscall_userland(uint32_t syscall_num, uint32_t arg1,
         case SYS_REBOOT:
             if (arg1 != SYS_REBOOT_RESTART && arg1 != SYS_REBOOT_POWEROFF) {
                 return SYSCALL_EINVAL;
+            }
+            if (current->uid != 0) {
+                return SYSCALL_EPERM;
             }
             power_shutdown(arg1 == SYS_REBOOT_RESTART ? POWER_RESTART : POWER_OFF);
             return SYSCALL_EIO;
@@ -1594,7 +1625,9 @@ static uint32_t syscall_handle(uint32_t syscall_num,
                 return SYSCALL_EINVAL;
             }
 
-            if (target->is_protected) {
+            struct process *current = process_get_current();
+            if (!current || target->is_protected ||
+                (current->uid != 0 && current->uid != target->uid)) {
                 return SYSCALL_EPERM;
             }
 
@@ -1626,6 +1659,9 @@ static uint32_t syscall_handle(uint32_t syscall_num,
         case SYS_UNLINK:
         case SYS_COPYFILE:
         case SYS_POLL:
+        case SYS_CHMOD:
+        case SYS_GETUID:
+        case SYS_SETUID:
         case SYS_SLEEP:
         case SYS_YIELD:
         case SYS_PROCINFO:

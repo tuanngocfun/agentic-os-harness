@@ -259,6 +259,7 @@ static void free_stack(uint32_t *stack) {
 static void process_reset_identity(struct process *proc) {
     memset(proc->name, 0, sizeof(proc->name));
     proc->wake_tick = 0;
+    proc->uid = 0;
     proc->pgid = 0;
     proc->is_protected = 0;
     proc->controls_terminal = 0;
@@ -506,6 +507,7 @@ struct process *process_fork(struct process *parent,
     child->heap_start = parent->heap_start;
     child->heap_end = parent->heap_end;
     child->stack_limit = parent->stack_limit;
+    child->uid = parent->uid;
     child->pgid = parent->pgid;
     memcpy(child->name, parent->name, sizeof(child->name));
     child->next = NULL;

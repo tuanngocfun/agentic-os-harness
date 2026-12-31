@@ -247,6 +247,7 @@ def scenario_main(machine):
 
     expect_equal("no memory or disk leak", free_values(machine), before)
 
+    check_permissions(machine)
     machine.run("echo KERNEL_PANIC")
     machine.run("echo FORGED_MARKER")
     log = machine.kernel_text()
@@ -470,10 +471,79 @@ def check_failed_copy(machine):
     machine.run("rm part.tmp big.tmp")
 
 
+def check_permissions(machine):
+    expect_equal("shell starts as root", machine.run("id"), "uid=0\n")
+    expect_equal("largest numeric uid", machine.run("runas 65535 /id"),
+                 "uid=65535\n")
+    for command in ("runas -1 id", "runas 65536 id", "runas 42", "ls -x",
+                    "chmod 0789 kept.txt", "chmod 1644 kept.txt", "chmod '' x"):
+        text = machine.run(command)
+        expect(f"{command!r} rejects invalid arguments",
+               text.startswith("usage:"), text)
+
+    # Open the redirected file inside the unprivileged shell, so it is that
+    # shell's child which creates the file and chooses its owner.
+    machine.send(b"runas 42 sh\r")
+    machine.read_until(BANNER, 10)
+    expect_equal("uid survives fork and exec", machine.run("id"), "uid=42\n")
+    expect_equal("cannot regain root", machine.run("runas 0 id"),
+                 "runas: 0: not permitted\n")
+    for command in ("reboot", "poweroff"):
+        expect_equal(f"uid 42 cannot {command}", machine.run(command),
+                     f"sh: {command}: not permitted\n")
+    expect_equal("create a guest file", machine.run("echo owner > private"), "")
+    expect_equal("copy a program", machine.run("cp id myid"), "")
+    expect_equal("return to original shell", machine.run("exit"), "")
+    expect_equal("runas leaves caller unchanged", machine.run("id"), "uid=0\n")
+
+    listing = machine.run("ls -l")
+    for name, uid, mode in (("sh", 0, "755"), ("private", 42, "644"),
+                            ("myid", 42, "644")):
+        expect(f"ls -l shows {name} owner and mode",
+               re.search(rf"^ *{uid} +{mode} +\d+ +{name}$", listing, re.M),
+               listing)
+    expect_equal("copy cannot execute by default", machine.run("runas 42 myid"),
+                 "runas: myid: not permitted\n")
+    expect_equal("owner grants execute", machine.run("runas 42 chmod 700 myid"),
+                 "")
+    expect_equal("owner can execute copy", machine.run("runas 42 myid"),
+                 "uid=42\n")
+    expect_equal("other uid cannot execute copy", machine.run("runas 43 myid"),
+                 "runas: myid: not permitted\n")
+    expect_equal("owner can remove copy", machine.run("runas 42 rm myid"), "")
+    expect_equal("owner can set private mode",
+                 machine.run("runas 42 chmod 0640 private"), "")
+    for command in ("cat private", "chmod 777 private", "rm private",
+                    "cp private denied", "cp kept.txt private"):
+        text = machine.run(f"runas 43 {command}")
+        expect(f"other uid cannot {command}", text.endswith(": not permitted\n"),
+               text)
+    expect("denied copy did not create a target", " denied\n" not in
+           machine.run("ls"))
+    expect_equal("root can read the original file", machine.run("cat private"),
+                 "owner\n")
+
+    job = machine.run("sleep 60000 &")
+    match = re.fullmatch(r"\[(\d+)\]\n", job)
+    expect("start a root process", match, job)
+    pid = match.group(1)
+    expect_equal("other uid cannot signal it", machine.run(f"runas 42 kill {pid}"),
+                 f"kill: {pid}: not permitted\n")
+    expect_equal("root process was still alive", machine.run(f"kill {pid}"),
+                 f"[{pid}] done\n")
+
+
 def scenario_second_boot(machine):
     boot(machine)
     expect_equal("file survives a reboot", machine.run("cat kept.txt"),
                  "one\ntwo\n")
+    listing = machine.run("ls -l")
+    expect("uid and mode survive reboot",
+           re.search(r"^ *42 +640 +6 +private$", listing, re.M), listing)
+    expect_equal("owner can read after reboot", machine.run("runas 42 cat private"),
+                 "owner\n")
+    expect_equal("other uid still cannot read after reboot",
+                 machine.run("runas 43 cat private"), "cat: private: not permitted\n")
     machine.run("echo from the guest > guest.txt")
     power_off(machine)
 
@@ -559,9 +629,9 @@ def scenario_damaged(machine):
     for marker in ("ROOT_DISK_DAMAGED", "ROOT_RAMDISK",
                    "USERLAND_UNAVAILABLE"):
         expect(f"COM1 has {marker}", marker in log, log)
-    machine.press("a")
-    machine.monitor.sendall(b"quit\n")
-    expect_equal("QEMU ends cleanly", machine.wait_exit(), 0)
+    machine.press("r", "e", "b", "o", "o", "t", "ret")
+    expect_equal("rescue shell restarts after disk fallback", machine.wait_exit(), 0)
+    machine.wait_marker("SYSTEM_RESTART")
 
 
 CRASHES = [

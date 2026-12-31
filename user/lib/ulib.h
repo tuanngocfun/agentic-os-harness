@@ -32,6 +32,9 @@ int exec(const char *path, char *const argv[]);
 /* status may be NULL. Pass pid -1 to wait for any child. */
 int waitpid(int pid, uint32_t *status, uint32_t options);
 int getpid(void);
+int getuid(void);
+/* Only uid 0 can change identity. Dropping privileges is irreversible. */
+int setuid(uint32_t uid);
 int kill(int pid, int signal);
 int setpgid(int pid, int pgid);
 int tcsetpgrp(int pgid);
@@ -82,6 +85,7 @@ int unlink(const char *path);
 int copyfile(const char *source, const char *target);
 int readdir(uint32_t index, struct sys_dirent *entry);
 int stat(const char *path, struct syscall_file_stat *out);
+int chmod(const char *path, uint32_t mode);
 int sync(void);
 
 int procinfo(uint32_t index, struct sys_procinfo *info);

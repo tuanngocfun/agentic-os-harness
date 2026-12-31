@@ -347,6 +347,85 @@ static void check_directory_error(const char *image, enum dir_fault fault) {
             name, 0, "remount did not recover a consistent disk");
 }
 
+static int file_mode_is(const char *path, uint32_t uid, uint32_t mode) {
+    struct simplefs_file_info info;
+
+    return simplefs_stat(path, &info) == VFS_SUCCESS &&
+           FILE_UID(info.flags) == uid && FILE_MODE(info.flags) == mode;
+}
+
+static int check_access(uint32_t uid, uint32_t rights) {
+    return simplefs_open_as("/owned", VFS_O_RDONLY, uid, NULL) ==
+               ((rights & 4) ? VFS_SUCCESS : VFS_EPERM) &&
+           simplefs_open_as("/owned", VFS_O_WRONLY, uid, NULL) ==
+               ((rights & 2) ? VFS_SUCCESS : VFS_EPERM) &&
+           simplefs_open_as("/owned", VFS_O_RDWR, uid, NULL) ==
+               ((rights & 6) == 6 ? VFS_SUCCESS : VFS_EPERM) &&
+           simplefs_check_exec("/owned", uid) ==
+               ((rights & 1) ? VFS_SUCCESS : VFS_EPERM);
+}
+
+static void check_modes(const char *image) {
+    const char *name = "file permissions";
+    const uint32_t owner = FILE_UID_MAX;
+    const uint32_t other = 17;
+    const uint32_t create = VFS_O_CREAT | VFS_O_WRONLY;
+    uint32_t before;
+
+    fail_at = NO_FAULT;
+    fail_forever = 0;
+    require(load(image) && simplefs_mount(&device) == VFS_SUCCESS &&
+            file_mode_is("/a", 0, 0755) &&
+            simplefs_check_exec("/a", other) == VFS_SUCCESS &&
+            simplefs_open_as("/a", VFS_O_WRONLY, other, NULL) == VFS_EPERM,
+            name, 0, "legacy file defaults");
+    require(simplefs_open_as("/owned", create, owner, NULL) == VFS_SUCCESS &&
+            file_mode_is("/owned", owner, 0644) &&
+            simplefs_write("/owned", 0, "old", 3) == 3,
+            name, 0, "creator or default mode");
+    /* Group bits must be stored, but confer no rights. */
+    for (uint32_t mode = 0; mode <= 0777; mode++) {
+        require(simplefs_chmod("/owned", mode, owner) == VFS_SUCCESS &&
+                file_mode_is("/owned", owner, mode) &&
+                check_access(owner, mode >> 6) &&
+                check_access(other, mode & 7) && check_access(0, 7),
+                name, mode, "unexpected access rights");
+    }
+    require(simplefs_chmod("/owned", 0600, 0) == VFS_SUCCESS,
+            name, 0, "root chmod");
+    before = writes;
+    require(simplefs_open_as("/bad", create, FILE_UID_MAX + 1, NULL) == VFS_EINVAL &&
+            simplefs_chmod("/owned", 01000, owner) == VFS_EINVAL &&
+            simplefs_chmod("/owned", 0777, other) == VFS_EPERM &&
+            simplefs_unlink_as("/owned", other) == VFS_EPERM &&
+            simplefs_open_as("/owned", create | VFS_O_TRUNC, other, NULL) ==
+                VFS_EPERM &&
+            simplefs_copyfile_as("/owned", "/new", other) == VFS_EPERM &&
+            simplefs_copyfile_as("/a", "/owned", other) == VFS_EPERM &&
+            writes == before,
+            name, 0, "refused operation changed the disk");
+
+    fail_at = writes;
+    require(simplefs_chmod("/owned", 0777, owner) == VFS_EIO,
+            name, fail_at, "failed chmod looked successful");
+    fail_at = NO_FAULT;
+    require(simplefs_mount(&device) == VFS_SUCCESS &&
+            file_mode_is("/owned", owner, 0600) && check_access(other, 0),
+            name, 0, "failed chmod changed permissions on remount");
+
+    require(simplefs_copyfile_as("/a", "/copy", other) == VFS_SUCCESS &&
+            simplefs_chmod("/owned", 0602, owner) == VFS_SUCCESS &&
+            simplefs_copyfile_as("/copy", "/owned", other) == VFS_SUCCESS &&
+            simplefs_mount(&device) == VFS_SUCCESS &&
+            file_mode_is("/copy", other, 0644) &&
+            file_mode_is("/owned", owner, 0602),
+            name, 0, "copy ownership or mode after remount");
+    require(simplefs_unlink_as("/owned", owner) == VFS_SUCCESS &&
+            simplefs_unlink("/copy") == VFS_SUCCESS,
+            name, 0, "owner or root cannot unlink");
+    puts("[PASS] all 512 modes, legacy files, access checks and failed chmod");
+}
+
 static int run_faults(const char *image) {
     static const struct operation operations[] = {
         {"truncate", op_truncate, 0, 0},
@@ -380,6 +459,7 @@ static int run_faults(const char *image) {
         }
     }
     printf("[PASS] %u failed writes left files and free space intact\n", cases);
+    check_modes(image);
     check_copy(image);
     check_directory_error(image, DIR_STORED);
     check_directory_error(image, DIR_UNREADABLE);

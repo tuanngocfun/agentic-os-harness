@@ -39,6 +39,14 @@ int getpid(void) {
     return syscall3(SYS_GETPID, 0, 0, 0);
 }
 
+int getuid(void) {
+    return syscall3(SYS_GETUID, 0, 0, 0);
+}
+
+int setuid(uint32_t uid) {
+    return syscall3(SYS_SETUID, uid, 0, 0);
+}
+
 int kill(int pid, int signal) {
     return syscall3(SYS_KILL, (uint32_t)pid, (uint32_t)signal, 0);
 }
@@ -204,6 +212,10 @@ int readdir(uint32_t index, struct sys_dirent *entry) {
 
 int stat(const char *path, struct syscall_file_stat *out) {
     return syscall3(SYS_STAT, (uint32_t)path, (uint32_t)out, 0);
+}
+
+int chmod(const char *path, uint32_t mode) {
+    return syscall3(SYS_CHMOD, (uint32_t)path, mode, 0);
 }
 
 int sync(void) {

@@ -265,6 +265,53 @@ static void test_descriptor_limits(void) {
     check("remove the kept file", unlink("/ut.keep") == 0);
 }
 
+/* A dropped uid applies to future opens, even within the same process.
+ * File descriptions passed by a privileged caller retain their access. */
+static void test_credentials(void) {
+    struct syscall_file_stat info;
+    uint32_t status = 1;
+    int fd = open("/ut.perm", O_RDWR | O_CREAT | O_TRUNC);
+
+    check("uid range", getuid() == 0 &&
+          is_error(setuid(FILE_UID_MAX + 1), SYSCALL_EINVAL) && getuid() == 0);
+    check("chmod validates mode", is_error(chmod("/ut.perm", 01000),
+                                           SYSCALL_EINVAL));
+    check("root private file", fd >= 0 && write(fd, "old", 3) == 3 &&
+          chmod("/ut.perm", 0600) == 0 && stat("/ut.perm", &info) == 0 &&
+          FILE_UID(info.flags) == 0 && FILE_MODE(info.flags) == 0600);
+    int child = fork();
+    if (child == 0) {
+        if (setuid(51) || getuid() != 51 || setuid(51) ||
+            !is_error(setuid(52), SYSCALL_EPERM) ||
+            !is_error(setuid(0), SYSCALL_EPERM)) {
+            exit(1);
+        }
+        if (!is_error(open("/ut.perm", O_RDONLY), SYSCALL_EPERM) ||
+            !is_error(open("/ut.perm", O_WRONLY | O_CREAT | O_TRUNC),
+                      SYSCALL_EPERM) ||
+            !is_error(chmod("/ut.perm", 0777), SYSCALL_EPERM)) {
+            exit(2);
+        }
+        if (write(fd, "!", 1) != 1) {
+            exit(3);
+        }
+        int peer = fork();
+        if (peer == 0) {
+            (void)sleep_ms(30000);
+            exit(1);
+        }
+        exit(peer > 0 && kill(peer, SIGTERM) == 0 &&
+             waitpid(peer, &status, 0) == peer && WTERMSIG(status) == SIGTERM
+                 ? 0 : 4);
+    }
+    check("dropped uid and same-user signal",
+          child > 0 && waitpid(child, &status, 0) == child && status == 0);
+    (void)close(fd);
+    check("denied truncation preserves data, inherited fd still writes",
+          getuid() == 0 && holds_text("/ut.perm", "old!"));
+    check("remove private file", unlink("/ut.perm") == 0);
+}
+
 /* A job in the background must not take what is typed at the shell. */
 static void test_background_input(void) {
     uint32_t status = 1;
@@ -685,7 +732,8 @@ static void test_bad_pointers(void) {
     static const uint32_t bad[] = {0, 0x1000, 0x7FFFFFFF, 0xBFFFFFFE,
                                    0xC0000000, 0xFFFFFFFF};
     static const uint32_t with_pointer[] = {
-        SYS_PUTS, SYS_OPEN, SYS_UNLINK, SYS_EXEC, SYS_SYSINFO, SYS_PIPE};
+        SYS_PUTS, SYS_OPEN, SYS_UNLINK, SYS_EXEC, SYS_SYSINFO, SYS_PIPE,
+        SYS_CHMOD};
     int ok = 1;
 
     for (uint32_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
@@ -782,6 +830,7 @@ int main(int argc, char **argv) {
     test_disk_full();
     test_descriptors();
     test_descriptor_limits();
+    test_credentials();
     test_background_input();
     test_pipe_stream();
     test_pipe_readers();
