@@ -823,12 +823,11 @@ static uint32_t syscall_userland(uint32_t syscall_num, uint32_t arg1,
         case SYS_SYSINFO:
             return syscall_sysinfo(arg1);
         case SYS_REBOOT:
-            if (arg1 == SYS_REBOOT_RESTART) {
-                power_restart();
-            } else if (arg1 == SYS_REBOOT_POWEROFF) {
-                power_off();
+            if (arg1 != SYS_REBOOT_RESTART && arg1 != SYS_REBOOT_POWEROFF) {
+                return SYSCALL_EINVAL;
             }
-            return SYSCALL_EINVAL;
+            power_shutdown(arg1 == SYS_REBOOT_RESTART ? POWER_RESTART : POWER_OFF);
+            return SYSCALL_EIO;
         case SYS_SETPGID:
             return syscall_setpgid(current, arg1, arg2);
         case SYS_TCSETPGRP:

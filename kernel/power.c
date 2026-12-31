@@ -19,13 +19,12 @@ static __attribute__((noreturn)) void halt_forever(void) {
     }
 }
 
-void power_restart(void) {
+static __attribute__((noreturn)) void reset_cpu(void) {
     const struct {
         uint16_t limit;
         uint32_t base;
     } __attribute__((packed)) empty_idt = {0, 0};
 
-    (void)ata_flush_all();
     serial_puts("SYSTEM_RESTART\n");
     for (uint32_t i = 0; i < RESET_POLL_LIMIT; i++) {
         if ((io_in8(KEYBOARD_COMMAND) & KEYBOARD_BUSY) == 0) {
@@ -42,8 +41,13 @@ void power_restart(void) {
     halt_forever();
 }
 
-void power_off(void) {
-    (void)ata_flush_all();
+void power_shutdown(enum power_action action) {
+    if (ata_flush_all() != BLKDEV_SUCCESS) {
+        return;
+    }
+    if (action == POWER_RESTART) {
+        reset_cpu();
+    }
     serial_puts("SYSTEM_POWEROFF\n");
     io_out16(ACPI_PM1A_CONTROL, ACPI_POWER_OFF);
     /* Only reached on hardware without that port: safe to switch off now. */

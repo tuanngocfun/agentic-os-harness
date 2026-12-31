@@ -103,6 +103,21 @@ CONF
 done
 DRIVE="blkdebug:$work/read-error.conf:$OS_IMG" run_scenario read-error
 
+# The first cache flush after a write fails. Retrying must actually shut down.
+cat > "$work/flush-error.conf" <<CONF
+[inject-error]
+event = "flush_to_disk"
+iotype = "flush"
+errno = "5"
+once = "on"
+CONF
+for action in reboot poweroff; do
+  cp "$SOURCE_IMG" "$OS_IMG" || fail "cannot copy the image"
+  DRIVE="blkdebug:$work/flush-error.conf:$OS_IMG" run_scenario "flush-$action"
+  [ "$(python3 tools/simplefs.py cat "$OS_IMG" dirty --lba "$FS_PARTITION_LBA")" = retry ] ||
+    fail "file did not survive $action after a failed flush"
+done
+
 # RT-FS-003: damage the filesystem in different ways: the superblock, two files sharing
 # their sectors, and two files with one name. The kernel must fall back without
 # touching the disk.

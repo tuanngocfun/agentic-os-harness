@@ -453,6 +453,24 @@ def scenario_read_error(machine):
     power_off(machine)
 
 
+def scenario_flush_error(machine, command):
+    """A failed final flush must return to the same shell and allow retry."""
+    boot(machine)
+    expect_equal("write before flush", machine.run("echo retry > dirty"), "")
+    expect_equal(f"{command} reports a failed flush", machine.run(command),
+                 f"sh: {command}: input/output error\n")
+    log = machine.kernel_text().splitlines()
+    expect("no shutdown after failed flush",
+           "SYSTEM_POWEROFF" not in log and "SYSTEM_RESTART" not in log)
+    expect_equal("disk still usable after failed flush",
+                 machine.run("cat dirty"), "retry\n")
+    machine.send(command.encode() + b"\r")
+    # -no-reboot makes both kinds of shutdown exit QEMU.
+    expect_equal(f"{command} succeeds on retry", machine.wait_exit(), 0)
+    machine.wait_marker("SYSTEM_RESTART" if command == "reboot"
+                        else "SYSTEM_POWEROFF")
+
+
 def scenario_first_launch(machine):
     boot(machine)
     machine.run("echo keep me > mine.txt")
@@ -490,6 +508,8 @@ SCENARIOS = {
     "damaged": scenario_damaged,
     "write-error": scenario_write_error,
     "read-error": scenario_read_error,
+    "flush-reboot": lambda guest: scenario_flush_error(guest, "reboot"),
+    "flush-poweroff": lambda guest: scenario_flush_error(guest, "poweroff"),
     "first-launch": scenario_first_launch,
     "next-launch": scenario_next_launch,
 }
