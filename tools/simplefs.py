@@ -131,9 +131,9 @@ def unpack(disk):
 def upgrade(image, template, lba, programs):
     """Publish a sibling image with current boot code and programs. Never replace."""
     image = image.resolve(strict=True)
-    if image.suffix != ".img" or not image.is_file() or lba < 1:
+    if not image.name.endswith(".img") or not image.is_file() or lba < 1:
         raise SimpleFSError("expected a regular guest disk with a partition")
-    output = image.with_suffix(".upgraded.img")
+    output = image.with_name(image.name[:-4] + ".upgraded.img")
     current = template.read_bytes()
     split = lba * SECTOR
     if (len(current) <= split or current[510:512] != b"\x55\xaa" or

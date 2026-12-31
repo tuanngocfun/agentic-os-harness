@@ -155,6 +155,17 @@ grep -Fq "make reset-disk DISK=$work/other.img" "$work/output" ||
   fail "a disk with another layout was modified"
 echo "[PASS] a disk with another layout is refused and unchanged"
 
+# A hard link at the old lock path must never truncate a guest disk.
+mkdir "$work/build" || fail "cannot create a test build directory"
+cp "$OS_IMG" "$work/build/os.img" || fail "cannot copy the build image"
+cp "$disk" "$work/.img" || fail "cannot prepare a hidden disk"
+ln "$work/.img" "$work/build/guest_disk.lock" || fail "cannot link the disk"
+bash "$SCRIPTS/guest_disk.sh" upgrade "$work/build/os.img" "$work/.img" \
+  "$FS_PARTITION_LBA" wc || fail "could not upgrade a hidden disk"
+[ -s "$work/.upgraded.img" ] && cmp "$disk" "$work/.img" ||
+  fail "a link at the old lock path damaged a guest disk"
+echo "[PASS] disk operations leave the old lock path untouched"
+
 # Two first launches at once: hold the first one in the middle of its copy.
 mkdir "$work/bin"
 cat > "$work/bin/cp" <<CP

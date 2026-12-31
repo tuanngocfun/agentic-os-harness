@@ -7,7 +7,7 @@
 #
 # prepare copies IMAGE the first time. After that it only refreshes the boot
 # sectors and the kernel, so files made in the guest stay. reset deletes DISK.
-# Neither accepts a DISK inside the build directory, which `make clean` deletes.
+# All commands refuse a DISK inside the build directory, which `make clean` deletes.
 set -euo pipefail
 
 fail() {
@@ -70,7 +70,9 @@ reset_command="make reset-disk DISK=$(printf %q "$disk")"
 # One launch or reset at a time, or two first launches would replace each
 # other's disk.
 mkdir -p -- "$build_dir"
-exec 9>"$build_dir/guest_disk.lock"
+# Lock the directory itself. Opening a lock file for writing could truncate
+# an unrelated file if someone had linked it to the lock path.
+exec 9<"$build_dir"
 flock 9
 
 if [ "$command" = reset ]; then
