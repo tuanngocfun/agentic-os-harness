@@ -18,10 +18,16 @@ static uint8_t pristine[sizeof(disk)];
 static uint32_t writes;
 static uint32_t fail_at = NO_FAULT;
 static int fail_forever;
+static uint32_t unreadable = NO_FAULT;
+enum dir_fault { DIR_OK, DIR_STORED, DIR_UNREADABLE };
+static enum dir_fault directory_fault;
 
 static int disk_read(struct block_device *dev, uint32_t lba, void *buffer) {
     if (lba >= dev->sector_count) {
         return BLKDEV_EINVAL;
+    }
+    if (lba == unreadable) {
+        return BLKDEV_EIO;
     }
     memcpy(buffer, disk + lba * SECTOR_SIZE, SECTOR_SIZE);
     return BLKDEV_SUCCESS;
@@ -35,6 +41,14 @@ static int disk_write(struct block_device *dev, uint32_t lba,
         return BLKDEV_EINVAL;
     }
     if (number == fail_at || (fail_forever && number > fail_at)) {
+        return BLKDEV_EIO;
+    }
+    if (lba == SIMPLEFS_DIR_START && directory_fault != DIR_OK) {
+        if (directory_fault == DIR_STORED) {
+            memcpy(disk + lba * SECTOR_SIZE, buffer, SECTOR_SIZE);
+        } else {
+            unreadable = lba;
+        }
         return BLKDEV_EIO;
     }
     memcpy(disk + lba * SECTOR_SIZE, buffer, SECTOR_SIZE);
@@ -91,6 +105,14 @@ static int op_truncate(void) {
 
 static int op_create(void) {
     return simplefs_open("/fresh", VFS_O_CREAT, NULL);
+}
+
+static int op_copy_new(void) {
+    return simplefs_copyfile("/gap", "/fresh");
+}
+
+static int op_copy_replace(void) {
+    return simplefs_copyfile("/gap", "/old");
 }
 
 static int op_grow(void) {
@@ -223,6 +245,8 @@ static int try_fault(const struct operation *op, uint32_t fault,
         require(file_is_intact(files[i], op), name, fault, "file was damaged");
     }
 
+    require(simplefs_stat("/fresh", &info) == VFS_ENOENT, name, fault,
+            "failed operation created a file");
     /* Reuse whatever is considered free; it must not belong to a file. */
     simplefs_usage(&total, &free_live);
     require(simplefs_open("/probe", VFS_O_CREAT, NULL) == VFS_SUCCESS &&
@@ -250,10 +274,164 @@ static int try_fault(const struct operation *op, uint32_t fault,
     return 1;
 }
 
+static void check_copy(const char *image) {
+    const char *name = "copy";
+    struct simplefs_file_info src;
+    struct simplefs_file_info dst;
+    uint32_t total;
+    uint32_t before;
+    uint32_t after;
+    uint8_t data[1501];
+    uint8_t original[100];
+    uint8_t copied[1501];
+
+    fail_at = NO_FAULT;
+    require(load(image) && simplefs_mount(&device) == VFS_SUCCESS &&
+            simplefs_stat("/b", &src) == VFS_SUCCESS &&
+            simplefs_stat("/a", &dst) == VFS_SUCCESS &&
+            simplefs_read("/b", 0, data, sizeof(data)) == 1500 &&
+            simplefs_read("/a", 0, original, sizeof(original)) == 100,
+            name, 0, "setup");
+    simplefs_usage(&total, &before);
+
+    /* Stop midway through reading the source, after the first data write. */
+    unreadable = src.start_sector + 1;
+    require(simplefs_copyfile("/b", "/a") == VFS_EIO,
+            name, 0, "lost read reported as success");
+    unreadable = NO_FAULT;
+    simplefs_usage(&total, &after);
+    require(before == after &&
+            simplefs_read("/a", 0, copied, sizeof(copied)) == 100 &&
+            memcmp(copied, original, sizeof(original)) == 0,
+            name, 0, "mid-copy read error damaged target or leaked space");
+
+    /* Overwriting an existing file should not need a second directory slot. */
+    for (int i = 0; i < SIMPLEFS_MAX_FILES - 4; i++) {
+        char path[16];
+        snprintf(path, sizeof(path), "/file%d", i);
+        require(simplefs_open(path, VFS_O_CREAT, NULL) == VFS_SUCCESS,
+                name, 0, "fill directory");
+    }
+    require(simplefs_copyfile("/b", "/new") == VFS_ENOSPC &&
+            simplefs_copyfile("/b", "/a") == VFS_SUCCESS,
+            name, 0, "copy with full directory");
+    simplefs_usage(&total, &after);
+    require(after == before + dst.allocated_sectors - src.allocated_sectors &&
+            simplefs_mount(&device) == VFS_SUCCESS &&
+            simplefs_read("/a", 0, copied, sizeof(copied)) == 1500 &&
+            memcmp(copied, data, 1500) == 0,
+            name, 0, "overwritten file or space accounting incorrect");
+    puts("[PASS] copy handles mid-file read errors and a full directory");
+}
+
+/* An error need not mean that the disk kept the old directory. */
+static void check_directory_error(const char *image, enum dir_fault fault) {
+    const char *name = "uncertain directory update";
+    struct simplefs_file_info info;
+
+    require(load(image) && simplefs_mount(&device) == VFS_SUCCESS,
+            name, 0, "setup");
+    directory_fault = fault;
+    require(simplefs_copyfile("/b", "/a") == VFS_EIO,
+            name, 0, "lost error");
+    directory_fault = DIR_OK;
+    unreadable = NO_FAULT;
+    require(simplefs_open("/probe", VFS_O_CREAT, NULL) == VFS_EIO &&
+            simplefs_write("/c", 0, new_data, sizeof(new_data)) == VFS_EIO,
+            name, 0, "stale allocation map still usable");
+    require(simplefs_mount(&device) == VFS_SUCCESS &&
+            simplefs_stat("/a", &info) == VFS_SUCCESS &&
+            info.size == (fault == DIR_STORED ? 1500u : 100u) &&
+            simplefs_copyfile("/b", "/probe") == VFS_SUCCESS &&
+            simplefs_mount(&device) == VFS_SUCCESS,
+            name, 0, "remount did not recover a consistent disk");
+}
+
+static int file_mode_is(const char *path, uint32_t uid, uint32_t mode) {
+    struct simplefs_file_info info;
+
+    return simplefs_stat(path, &info) == VFS_SUCCESS &&
+           FILE_UID(info.flags) == uid && FILE_MODE(info.flags) == mode;
+}
+
+static int check_access(uint32_t uid, uint32_t rights) {
+    return simplefs_open_as("/owned", VFS_O_RDONLY, uid, NULL) ==
+               ((rights & 4) ? VFS_SUCCESS : VFS_EPERM) &&
+           simplefs_open_as("/owned", VFS_O_WRONLY, uid, NULL) ==
+               ((rights & 2) ? VFS_SUCCESS : VFS_EPERM) &&
+           simplefs_open_as("/owned", VFS_O_RDWR, uid, NULL) ==
+               ((rights & 6) == 6 ? VFS_SUCCESS : VFS_EPERM) &&
+           simplefs_check_exec("/owned", uid) ==
+               ((rights & 1) ? VFS_SUCCESS : VFS_EPERM);
+}
+
+static void check_modes(const char *image) {
+    const char *name = "file permissions";
+    const uint32_t owner = FILE_UID_MAX;
+    const uint32_t other = 17;
+    const uint32_t create = VFS_O_CREAT | VFS_O_WRONLY;
+    uint32_t before;
+
+    fail_at = NO_FAULT;
+    fail_forever = 0;
+    require(load(image) && simplefs_mount(&device) == VFS_SUCCESS &&
+            file_mode_is("/a", 0, 0755) &&
+            simplefs_check_exec("/a", other) == VFS_SUCCESS &&
+            simplefs_open_as("/a", VFS_O_WRONLY, other, NULL) == VFS_EPERM,
+            name, 0, "legacy file defaults");
+    require(simplefs_open_as("/owned", create, owner, NULL) == VFS_SUCCESS &&
+            file_mode_is("/owned", owner, 0644) &&
+            simplefs_write("/owned", 0, "old", 3) == 3,
+            name, 0, "creator or default mode");
+    /* Group bits must be stored, but confer no rights. */
+    for (uint32_t mode = 0; mode <= 0777; mode++) {
+        require(simplefs_chmod("/owned", mode, owner) == VFS_SUCCESS &&
+                file_mode_is("/owned", owner, mode) &&
+                check_access(owner, mode >> 6) &&
+                check_access(other, mode & 7) && check_access(0, 7),
+                name, mode, "unexpected access rights");
+    }
+    require(simplefs_chmod("/owned", 0600, 0) == VFS_SUCCESS,
+            name, 0, "root chmod");
+    before = writes;
+    require(simplefs_open_as("/bad", create, FILE_UID_MAX + 1, NULL) == VFS_EINVAL &&
+            simplefs_chmod("/owned", 01000, owner) == VFS_EINVAL &&
+            simplefs_chmod("/owned", 0777, other) == VFS_EPERM &&
+            simplefs_unlink_as("/owned", other) == VFS_EPERM &&
+            simplefs_open_as("/owned", create | VFS_O_TRUNC, other, NULL) ==
+                VFS_EPERM &&
+            simplefs_copyfile_as("/owned", "/new", other) == VFS_EPERM &&
+            simplefs_copyfile_as("/a", "/owned", other) == VFS_EPERM &&
+            writes == before,
+            name, 0, "refused operation changed the disk");
+
+    fail_at = writes;
+    require(simplefs_chmod("/owned", 0777, owner) == VFS_EIO,
+            name, fail_at, "failed chmod looked successful");
+    fail_at = NO_FAULT;
+    require(simplefs_mount(&device) == VFS_SUCCESS &&
+            file_mode_is("/owned", owner, 0600) && check_access(other, 0),
+            name, 0, "failed chmod changed permissions on remount");
+
+    require(simplefs_copyfile_as("/a", "/copy", other) == VFS_SUCCESS &&
+            simplefs_chmod("/owned", 0602, owner) == VFS_SUCCESS &&
+            simplefs_copyfile_as("/copy", "/owned", other) == VFS_SUCCESS &&
+            simplefs_mount(&device) == VFS_SUCCESS &&
+            file_mode_is("/copy", other, 0644) &&
+            file_mode_is("/owned", owner, 0602),
+            name, 0, "copy ownership or mode after remount");
+    require(simplefs_unlink_as("/owned", owner) == VFS_SUCCESS &&
+            simplefs_unlink("/copy") == VFS_SUCCESS,
+            name, 0, "owner or root cannot unlink");
+    puts("[PASS] all 512 modes, legacy files, access checks and failed chmod");
+}
+
 static int run_faults(const char *image) {
     static const struct operation operations[] = {
         {"truncate", op_truncate, 0, 0},
         {"create", op_create, 0, 0},
+        {"copy to new file", op_copy_new, 0, 0},
+        {"replace by copying", op_copy_replace, 0, 0},
         {"grow in place", op_grow, 0, 0},
         {"grow by moving", op_grow_moving, 0, 0},
         {"unlink", op_unlink, 0, 0},
@@ -281,6 +459,11 @@ static int run_faults(const char *image) {
         }
     }
     printf("[PASS] %u failed writes left files and free space intact\n", cases);
+    check_modes(image);
+    check_copy(image);
+    check_directory_error(image, DIR_STORED);
+    check_directory_error(image, DIR_UNREADABLE);
+    puts("[PASS] uncertain directory writes block further use until remount");
     return 0;
 }
 

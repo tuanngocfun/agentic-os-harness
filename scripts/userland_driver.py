@@ -163,7 +163,13 @@ def scenario_main(machine):
     expect_equal("pipe", machine.run("cat notes.txt | wc"), "2 2 8\n")
     expect_equal("three-stage pipe",
                  machine.run("cat notes.txt | cat | wc"), "2 2 8\n")
-    machine.run("cp notes.txt kept.txt")
+    machine.run("echo stale > kept.txt")
+    expect_equal("cp replaces an existing file",
+                 machine.run("cp notes.txt kept.txt"), "")
+    expect_equal("copy has exactly the new data", machine.run("cat kept.txt"),
+                 "one\ntwo\n")
+    expect("cp refuses its own source",
+           "same file" in machine.run("cp kept.txt /kept.txt"))
     machine.run("rm notes.txt")
     listing = machine.run("ls")
     expect("cp and rm", "kept.txt" in listing and "notes.txt" not in listing,
@@ -206,10 +212,27 @@ def scenario_main(machine):
     expect("wc refuses files it would ignore",
            "usage" in machine.run("wc kept.txt readme.txt"))
 
+    machine.send(b"usertests poll-console\r")
+    machine.read_until(b"waiting for line\r\n", 10)
+    machine.send(b"line\r")
+    text = machine.read_until(b"waiting for EOF\r\n", 10)
+    expect("poll wakes for input without consuming it",
+           "ok   poll console line\n" in text, text)
+    machine.send(b"\x04")
+    text = machine.read_until(PROMPT, 10)
+    expect("poll reports terminal EOF once",
+           "ok   poll console EOF\n" in text, text)
+
     text = machine.run("usertests", 90)
     expect("usertests", "usertests: all passed" in text and "FAIL" not in text,
            "\n".join(line for line in text.splitlines()
                      if not line.startswith("ok ")))
+
+    for test in ("small writes are all or nothing", "select counts ready bits",
+                 "hangup cannot appear as a timeout on an infinite wait",
+                 "poll wakes for the second descriptor before the deadline",
+                 "dropped uid and same-user signal", "copies release space"):
+        expect(test, f"ok   {test}" in text.splitlines(), "missing guest result")
 
     for mode, signal_number in CRASHES:  # RT-USER-001
         text = machine.run(f"crash {mode}")
@@ -230,6 +253,7 @@ def scenario_main(machine):
 
     expect_equal("no memory or disk leak", free_values(machine), before)
 
+    check_permissions(machine)
     machine.run("echo KERNEL_PANIC")
     machine.run("echo FORGED_MARKER")
     log = machine.kernel_text()
@@ -387,35 +411,151 @@ def check_failed_launches(machine):
         expect_equal(f"{command!r} ends when it cannot fork", text,
                      "sh: fork: out of memory\n")
         expect_equal("no stage is left behind", processes(machine), before)
-    machine.run("sleep 3 &")
+    job = machine.run("sleep 60000 &")
+    match = re.fullmatch(r"\[(\d+)\]\n", job)
+    expect("the last process slot is occupied", match, job)
+    pid = match.group(1)
     for _ in range(10):
         text = machine.run("echo x | cat")
         if text != "sh: fork: out of memory\n":
             raise Failure(f"launch without a process slot: {text!r}")
-    time.sleep(3.5)
-    machine.run("")
+    # A real long-lived job holds the last slot. Neither inspection nor
+    # recovery can rely on forking a helper or on a job timing out.
+    listing = processes(machine)
+    expect("ps identifies the last job at capacity",
+           len(listing) == MAX_PROCESSES and (pid, "sleep") in listing, listing)
+    init = next(p for p, name in listing if name == "init")
+    expect_equal("kill requires a target even after -9", machine.run("kill -9"),
+                 "usage: kill [-9] PID...\n")
+    expect_equal("kill checks targets at capacity",
+                 machine.run(f"kill xyz 4294967296 0 {init}"),
+                 "kill: xyz: invalid argument\n"
+                 "kill: 4294967296: invalid argument\n"
+                 "kill: 0: no such process\n"
+                 f"kill: {init}: not permitted\n")
+    expect_equal("failed kills leave all jobs alone", processes(machine),
+                 listing)
+    expect_equal("kill frees the last slot despite another invalid target",
+                 machine.run(f"kill -9 nope {pid}"),
+                 f"kill: nope: invalid argument\n[{pid}] done\n")
+    expect_equal("only the selected job is gone", processes(machine), before)
+    job = machine.run("sleep 1 &")
+    match = re.fullmatch(r"\[(\d+)\]\n", job)
+    expect("fill the last slot with a short job", match, job)
+    time.sleep(2)
+    expect_equal("the first command reuses a slot freed while at the prompt",
+                 machine.run("echo recovered"), f"[{match.group(1)}] done\nrecovered\n")
     expect_equal("a launch without a process slot leaks nothing",
                  machine.run("leaks"), clean)
     end_sleepers(machine)
     expect_equal("a reader gets the terminal afterwards",
                  machine.run("echo x | cat"), "x\n")
+    for command in ("ps | cat", "/ps"):
+        listing = machine.run(command)
+        expect(f"{command!r} still runs the ps program",
+               " ps\n" in listing and " sh\n" in listing, listing)
+    for command in ("kill -9 | cat", "/kill -9"):
+        expect_equal(f"{command!r} still runs the kill program",
+                     machine.run(command), "usage: kill [-9] PID...\n")
 
 
 def check_failed_copy(machine):
-    machine.run("cat" + " usertests" * 14 + " > part.tmp", 60)
-    machine.run("cat" + " part.tmp" * 10 + " > big.tmp", 60)
+    # Make a file just over half the remaining disk. The size of usertests
+    # changes whenever new system calls and their regression tests are added.
+    expect_equal("build the first copy fixture",
+                 machine.run("cat" + " usertests" * 14 + " > part.tmp", 60), "")
+    size = int(machine.run("wc part.tmp").split()[-1])
+    repeats = (free_values(machine)[1] * 1024 + 512) // (2 * size) + 1
+    expect_equal("build the large copy fixture",
+                 machine.run("cat" + " part.tmp" * repeats + " > big.tmp", 60),
+                 "")
     before = free_values(machine)
     text = machine.run("cp big.tmp copy.tmp", 60)
     expect("cp reports a full disk", "no space left" in text, text)
     expect("cp leaves no partial copy", "copy.tmp" not in machine.run("ls"))
     expect_equal("cp gives the space back", free_values(machine), before)
+    text = machine.run("cp big.tmp kept.txt", 60)
+    expect("cp reports a refused overwrite", "no space left" in text, text)
+    expect_equal("cp preserves an existing target on a full disk",
+                 machine.run("cat kept.txt"), "one\ntwo\n")
+    expect_equal("a refused overwrite leaks no space", free_values(machine),
+                 before)
     machine.run("rm part.tmp big.tmp")
+
+
+def check_permissions(machine):
+    expect_equal("shell starts as root", machine.run("id"), "uid=0\n")
+    expect_equal("largest numeric uid", machine.run("runas 65535 /id"),
+                 "uid=65535\n")
+    for command in ("runas -1 id", "runas 65536 id", "runas 42", "ls -x",
+                    "chmod 0789 kept.txt", "chmod 1644 kept.txt", "chmod '' x"):
+        text = machine.run(command)
+        expect(f"{command!r} rejects invalid arguments",
+               text.startswith("usage:"), text)
+
+    # Open the redirected file inside the unprivileged shell, so it is that
+    # shell's child which creates the file and chooses its owner.
+    machine.send(b"runas 42 sh\r")
+    machine.read_until(BANNER, 10)
+    expect_equal("uid survives fork and exec", machine.run("id"), "uid=42\n")
+    expect_equal("cannot regain root", machine.run("runas 0 id"),
+                 "runas: 0: not permitted\n")
+    for command in ("reboot", "poweroff"):
+        expect_equal(f"uid 42 cannot {command}", machine.run(command),
+                     f"sh: {command}: not permitted\n")
+    expect_equal("create a guest file", machine.run("echo owner > private"), "")
+    expect_equal("copy a program", machine.run("cp id myid"), "")
+    expect_equal("return to original shell", machine.run("exit"), "")
+    expect_equal("runas leaves caller unchanged", machine.run("id"), "uid=0\n")
+
+    listing = machine.run("ls -l")
+    for name, uid, mode in (("sh", 0, "755"), ("private", 42, "644"),
+                            ("myid", 42, "644")):
+        expect(f"ls -l shows {name} owner and mode",
+               re.search(rf"^ *{uid} +{mode} +\d+ +{name}$", listing, re.M),
+               listing)
+    expect_equal("copy cannot execute by default", machine.run("runas 42 myid"),
+                 "runas: myid: not permitted\n")
+    expect_equal("owner grants execute", machine.run("runas 42 chmod 700 myid"),
+                 "")
+    expect_equal("owner can execute copy", machine.run("runas 42 myid"),
+                 "uid=42\n")
+    expect_equal("other uid cannot execute copy", machine.run("runas 43 myid"),
+                 "runas: myid: not permitted\n")
+    expect_equal("owner can remove copy", machine.run("runas 42 rm myid"), "")
+    expect_equal("owner can set private mode",
+                 machine.run("runas 42 chmod 0640 private"), "")
+    for command in ("cat private", "chmod 777 private", "rm private",
+                    "cp private denied", "cp kept.txt private"):
+        text = machine.run(f"runas 43 {command}")
+        expect(f"other uid cannot {command}", text.endswith(": not permitted\n"),
+               text)
+    expect("denied copy did not create a target", " denied\n" not in
+           machine.run("ls"))
+    expect_equal("root can read the original file", machine.run("cat private"),
+                 "owner\n")
+
+    job = machine.run("sleep 60000 &")
+    match = re.fullmatch(r"\[(\d+)\]\n", job)
+    expect("start a root process", match, job)
+    pid = match.group(1)
+    expect_equal("other uid cannot signal it", machine.run(f"runas 42 kill {pid}"),
+                 f"kill: {pid}: not permitted\n")
+    expect_equal("root process was still alive", machine.run(f"kill {pid}"),
+                 f"[{pid}] done\n")
 
 
 def scenario_second_boot(machine):
     boot(machine)
     expect_equal("file survives a reboot", machine.run("cat kept.txt"),
                  "one\ntwo\n")
+    listing = machine.run("ls -l")
+    expect("uid and mode survive reboot",
+           re.search(r"^ *42 +640 +6 +private$", listing, re.M), listing)
+    expect_equal("owner can read after reboot", machine.run("runas 42 cat private"),
+                 "owner\n")
+    expect_equal("other uid still cannot read after reboot",
+                 machine.run("runas 43 cat private"), "cat: private: not permitted\n")
     machine.run("echo from the guest > guest.txt")
     power_off(machine)
 
@@ -426,7 +566,8 @@ def scenario_write_error(machine):
     before = free_values(machine)
     readme = machine.run("cat readme.txt")
     for command in ("echo x > new.txt", "echo x > readme.txt",
-                    "rm readme.txt", "echo x >> sh"):
+                    "rm readme.txt", "echo x >> sh",
+                    "cp sh readme.txt", "cp sh new.txt"):
         text = machine.run(command)
         expect(f"{command!r} reports the error", "input/output error" in text,
                text)
@@ -453,9 +594,29 @@ def scenario_read_error(machine):
     power_off(machine)
 
 
+def scenario_flush_error(machine, command):
+    """A failed final flush must return to the same shell and allow retry."""
+    boot(machine)
+    expect_equal("write before flush", machine.run("echo retry > dirty"), "")
+    expect_equal(f"{command} reports a failed flush", machine.run(command),
+                 f"sh: {command}: input/output error\n")
+    log = machine.kernel_text().splitlines()
+    expect("no shutdown after failed flush",
+           "SYSTEM_POWEROFF" not in log and "SYSTEM_RESTART" not in log)
+    expect_equal("disk still usable after failed flush",
+                 machine.run("cat dirty"), "retry\n")
+    machine.send(command.encode() + b"\r")
+    # -no-reboot makes both kinds of shutdown exit QEMU.
+    expect_equal(f"{command} succeeds on retry", machine.wait_exit(), 0)
+    machine.wait_marker("SYSTEM_RESTART" if command == "reboot"
+                        else "SYSTEM_POWEROFF")
+
+
 def scenario_first_launch(machine):
     boot(machine)
     machine.run("echo keep me > mine.txt")
+    # Simulate an outdated program on a disk containing user files.
+    machine.run("echo obsolete > wc")
     power_off(machine)
 
 
@@ -466,15 +627,23 @@ def scenario_next_launch(machine):
     power_off(machine)
 
 
+def scenario_upgraded_launch(machine):
+    boot(machine)
+    expect_equal("upgrade installs wc", machine.run("wc mine.txt"), "1 2 8\n")
+    expect_equal("upgrade keeps guest content", machine.run("cat mine.txt"),
+                 "keep me\n")
+    power_off(machine)
+
+
 def scenario_damaged(machine):
     machine.wait_marker("SHELL_READY")
     log = machine.kernel_text().splitlines()
     for marker in ("ROOT_DISK_DAMAGED", "ROOT_RAMDISK",
                    "USERLAND_UNAVAILABLE"):
         expect(f"COM1 has {marker}", marker in log, log)
-    machine.press("a")
-    machine.monitor.sendall(b"quit\n")
-    expect_equal("QEMU ends cleanly", machine.wait_exit(), 0)
+    machine.press("r", "e", "b", "o", "o", "t", "ret")
+    expect_equal("rescue shell restarts after disk fallback", machine.wait_exit(), 0)
+    machine.wait_marker("SYSTEM_RESTART")
 
 
 CRASHES = [
@@ -490,8 +659,11 @@ SCENARIOS = {
     "damaged": scenario_damaged,
     "write-error": scenario_write_error,
     "read-error": scenario_read_error,
+    "flush-reboot": lambda guest: scenario_flush_error(guest, "reboot"),
+    "flush-poweroff": lambda guest: scenario_flush_error(guest, "poweroff"),
     "first-launch": scenario_first_launch,
     "next-launch": scenario_next_launch,
+    "upgraded-launch": scenario_upgraded_launch,
 }
 
 

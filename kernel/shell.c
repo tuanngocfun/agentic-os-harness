@@ -1,5 +1,6 @@
 #include "shell.h"
 #include "keyboard.h"
+#include "power.h"
 #include "vga.h"
 #include "serial.h"
 #include "timer.h"
@@ -44,7 +45,7 @@ static void shell_execute(const char *cmd) {
         vga_puts("  uptime  - show system uptime\n");
         vga_puts("  mem     - show memory info\n");
         vga_puts("  version - show OS version\n");
-        vga_puts("  reboot  - reboot (triple fault)\n");
+        vga_puts("  reboot  - flush disks and reboot\n");
     } else if (strcmp(cmd, "clear") == 0) {
         vga_clear();
     } else if (strncmp(cmd, "echo ", 5) == 0) {
@@ -68,26 +69,8 @@ static void shell_execute(const char *cmd) {
         vga_puts("x86 Bare Metal OS v1.0.0 (rescue shell)\n");
         vga_puts("Built with i686-elf-gcc 13.2.0\n");
     } else if (strcmp(cmd, "reboot") == 0) {
-        vga_puts("Rebooting system...\n");
-
-        // Keyboard controller reset (most reliable)
-        uint8_t tmp;
-        asm volatile("inb $0x64, %0" : "=a"(tmp));
-        while (tmp & 0x02) {
-            asm volatile("inb $0x64, %0" : "=a"(tmp));
-        }
-        asm volatile("outb %0, $0x64" : : "a"((uint8_t)0xFE));
-
-        // Triple fault fallback
-        struct { uint16_t limit; uint32_t base; } null_idt = { 0, 0 };
-        asm volatile(
-            "cli\n"
-            "lidt %0\n"
-            "int $0x03\n"
-            : : "m"(null_idt)
-        );
-
-        while (1) { asm volatile("hlt"); }
+        power_shutdown(POWER_RESTART);
+        vga_puts("Disk flush failed. Reboot cancelled.\n");
     } else {
         vga_puts("Unknown command: ");
         vga_puts(cmd);

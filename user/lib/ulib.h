@@ -32,6 +32,9 @@ int exec(const char *path, char *const argv[]);
 /* status may be NULL. Pass pid -1 to wait for any child. */
 int waitpid(int pid, uint32_t *status, uint32_t options);
 int getpid(void);
+int getuid(void);
+/* Only uid 0 can change identity. Dropping privileges is irreversible. */
+int setuid(uint32_t uid);
 int kill(int pid, int signal);
 int setpgid(int pid, int pgid);
 int tcsetpgrp(int pgid);
@@ -43,14 +46,46 @@ int close(int fd);
 /* Both retry when the kernel asks the caller to try again. */
 int read(int fd, void *buffer, uint32_t count);
 int write(int fd, const void *buffer, uint32_t count);
+/* Never wait for pipe capacity, pipe data or console input. */
+int try_read(int fd, void *buffer, uint32_t count);
+int try_write(int fd, const void *buffer, uint32_t count);
 /* Writes everything or returns a negative error. */
 int write_all(int fd, const void *buffer, uint32_t count);
 int lseek(int fd, int32_t offset, uint32_t whence);
 int dup2(int old_fd, int new_fd);
 int pipe(int fds[2]);
+/*
+ * Wait for POLLIN/POLLOUT on at most POLL_MAX_FDS entries. Negative fds
+ * are ignored. POLLHUP, POLLERR and POLLNVAL need no subscription.
+ * Zero timeout checks once, a negative timeout waits indefinitely.
+ */
+int poll(struct pollfd *fds, uint32_t nfds, int timeout_ms);
+
+/* select supports ordinary reads/writes. There is no urgent-data channel. */
+#define FD_SETSIZE POLL_MAX_FDS
+typedef struct { uint32_t bits; } fd_set;
+struct timeval { int32_t tv_sec, tv_usec; };
+
+static inline uint32_t fd_bit(int fd) {
+    return (uint32_t)fd < FD_SETSIZE ? 1u << fd : 0;
+}
+
+#define FD_ZERO(set) ((set)->bits = 0)
+#define FD_SET(fd, set) ((set)->bits |= fd_bit(fd))
+#define FD_CLR(fd, set) ((set)->bits &= ~fd_bit(fd))
+#define FD_ISSET(fd, set) (((set)->bits & fd_bit(fd)) != 0)
+
+/* NULL timeout waits indefinitely. The timeout is left unchanged.
+ * exceptfds must be empty or NULL. On error all sets are unchanged. */
+int select(int nfds, fd_set *readfds, fd_set *writefds, fd_set *exceptfds,
+           const struct timeval *timeout);
+
 int unlink(const char *path);
+/* Requires a closed destination and enough free space for the whole copy. */
+int copyfile(const char *source, const char *target);
 int readdir(uint32_t index, struct sys_dirent *entry);
 int stat(const char *path, struct syscall_file_stat *out);
+int chmod(const char *path, uint32_t mode);
 int sync(void);
 
 int procinfo(uint32_t index, struct sys_procinfo *info);

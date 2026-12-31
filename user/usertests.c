@@ -145,6 +145,39 @@ static int is_missing(const char *path) {
     return is_error(stat(path, &info), SYSCALL_ENOENT);
 }
 
+static void test_copyfile(void) {
+    struct sys_sysinfo before;
+    struct sys_sysinfo after;
+    int fd;
+
+    (void)sysinfo(&before);
+    fd = open("/ut.src", O_WRONLY | O_CREAT | O_TRUNC);
+    check("create copy source", fd >= 0 && write(fd, "one", 3) == 3);
+    check("copy from an open file", copyfile("/ut.src", "/ut.dst") == 0);
+    check("copy owns its data", write(fd, "two", 3) == 3 &&
+          holds_text("/ut.dst", "one"));
+    (void)close(fd);
+    fd = open("/ut.dst", O_RDONLY);
+    check("refuse to replace an open file",
+          fd >= 0 && is_error(copyfile("/ut.src", "/ut.dst"), SYSCALL_EBUSY));
+    (void)close(fd);
+    check("refuse to copy to self",
+          is_error(copyfile("/ut.dst", "/ut.dst"), SYSCALL_EINVAL));
+    check("missing source", is_error(copyfile("/ut.none", "/ut.dst"),
+                                     SYSCALL_ENOENT));
+    check("refused copies leave the target intact", holds_text("/ut.dst", "one"));
+    check("replace destination", copyfile("/ut.src", "/ut.dst") == 0 &&
+          holds_text("/ut.dst", "onetwo"));
+    fd = open("/ut.src", O_WRONLY | O_TRUNC);
+    (void)close(fd);
+    check("replace with empty file", copyfile("/ut.src", "/ut.dst") == 0 &&
+          holds_text("/ut.dst", ""));
+    (void)unlink("/ut.src");
+    (void)unlink("/ut.dst");
+    check("copies release space", sysinfo(&after) == 0 &&
+          after.disk_free_sectors == before.disk_free_sectors);
+}
+
 static void make_kept_file(void) {
     int fd = open("/ut.keep", O_WRONLY | O_CREAT | O_TRUNC);
 
@@ -232,6 +265,53 @@ static void test_descriptor_limits(void) {
     check("remove the kept file", unlink("/ut.keep") == 0);
 }
 
+/* A dropped uid applies to future opens, even within the same process.
+ * File descriptions passed by a privileged caller retain their access. */
+static void test_credentials(void) {
+    struct syscall_file_stat info;
+    uint32_t status = 1;
+    int fd = open("/ut.perm", O_RDWR | O_CREAT | O_TRUNC);
+
+    check("uid range", getuid() == 0 &&
+          is_error(setuid(FILE_UID_MAX + 1), SYSCALL_EINVAL) && getuid() == 0);
+    check("chmod validates mode", is_error(chmod("/ut.perm", 01000),
+                                           SYSCALL_EINVAL));
+    check("root private file", fd >= 0 && write(fd, "old", 3) == 3 &&
+          chmod("/ut.perm", 0600) == 0 && stat("/ut.perm", &info) == 0 &&
+          FILE_UID(info.flags) == 0 && FILE_MODE(info.flags) == 0600);
+    int child = fork();
+    if (child == 0) {
+        if (setuid(51) || getuid() != 51 || setuid(51) ||
+            !is_error(setuid(52), SYSCALL_EPERM) ||
+            !is_error(setuid(0), SYSCALL_EPERM)) {
+            exit(1);
+        }
+        if (!is_error(open("/ut.perm", O_RDONLY), SYSCALL_EPERM) ||
+            !is_error(open("/ut.perm", O_WRONLY | O_CREAT | O_TRUNC),
+                      SYSCALL_EPERM) ||
+            !is_error(chmod("/ut.perm", 0777), SYSCALL_EPERM)) {
+            exit(2);
+        }
+        if (write(fd, "!", 1) != 1) {
+            exit(3);
+        }
+        int peer = fork();
+        if (peer == 0) {
+            (void)sleep_ms(30000);
+            exit(1);
+        }
+        exit(peer > 0 && kill(peer, SIGTERM) == 0 &&
+             waitpid(peer, &status, 0) == peer && WTERMSIG(status) == SIGTERM
+                 ? 0 : 4);
+    }
+    check("dropped uid and same-user signal",
+          child > 0 && waitpid(child, &status, 0) == child && status == 0);
+    (void)close(fd);
+    check("denied truncation preserves data, inherited fd still writes",
+          getuid() == 0 && holds_text("/ut.perm", "old!"));
+    check("remove private file", unlink("/ut.perm") == 0);
+}
+
 /* A job in the background must not take what is typed at the shell. */
 static void test_background_input(void) {
     uint32_t status = 1;
@@ -239,16 +319,20 @@ static void test_background_input(void) {
 
     if (child == 0) {
         char byte;
+        struct pollfd input = {STDIN, POLLIN, 0};
 
         (void)setpgid(0, 0);
         exit((is_error(read(STDIN, &byte, 1), SYSCALL_EIO) ? 0 : 1) +
-             (is_error(syscall3(SYS_GETCHAR, 0, 0, 0), SYSCALL_EIO) ? 0 : 2));
+             (is_error(syscall3(SYS_GETCHAR, 0, 0, 0), SYSCALL_EIO) ? 0 : 2) +
+             (poll(&input, 1, 0) == 1 && input.revents == POLLERR ? 0 : 4));
     }
     (void)waitpid(child, &status, 0);
     check("background read is refused",
           WIFEXITED(status) && (WEXITSTATUS(status) & 1) == 0);
     check("background key poll is refused",
           WIFEXITED(status) && (WEXITSTATUS(status) & 2) == 0);
+    check("background poll reports a terminal error",
+          WIFEXITED(status) && (WEXITSTATUS(status) & 4) == 0);
 }
 
 /* More data than a pipe holds, so both ends must block and wake each other. */
@@ -316,6 +400,221 @@ static void test_pipe_readers(void) {
     check("pipe end reaches all readers", ok);
     while (waitpid(-1, &status, WNOHANG) > 0) {
     }
+}
+
+/* Check that a failed small write makes no partial change to the pipe. */
+static void test_nonblocking_io(void) {
+    static char block[4096];
+    char byte;
+    int fds[2];
+
+    if (pipe(fds) < 0) {
+        check("nonblocking pipe setup", 0);
+        return;
+    }
+    check("empty input returns immediately",
+          is_error(try_read(fds[0], &byte, 1), SYSCALL_EAGAIN) &&
+          is_error(try_read(STDIN, &byte, 1), SYSCALL_EAGAIN));
+    check("full output returns immediately",
+          try_write(fds[1], block, sizeof(block)) == (int)sizeof(block) &&
+          is_error(try_write(fds[1], "x", 1), SYSCALL_EAGAIN));
+    check("small writes are all or nothing",
+          try_read(fds[0], &byte, 1) == 1 &&
+          is_error(try_write(fds[1], "xx", 2), SYSCALL_EAGAIN) &&
+          try_write(fds[1], "z", 1) == 1 &&
+          try_read(fds[0], block, sizeof(block)) == (int)sizeof(block) &&
+          block[sizeof(block) - 1] == 'z');
+    check("try I/O rejects wrong ends",
+          is_error(try_write(fds[0], "x", 1), SYSCALL_EBADF) &&
+          is_error(try_read(fds[1], &byte, 1), SYSCALL_EBADF));
+    (void)close(fds[0]);
+    check("nonblocking broken pipe",
+          is_error(try_write(fds[1], "x", 1), SYSCALL_EPIPE));
+    (void)close(fds[1]);
+}
+
+static void test_select(void) {
+    const struct timeval now = {0, 0};
+    const struct timeval tiny = {0, 1};
+    const struct timeval invalid = {0, 1000000};
+    const struct timeval overflow = {2147483, 647001};
+    fd_set reads;
+    fd_set writes;
+    int fds[2];
+    char byte;
+
+    if (pipe(fds) < 0) {
+        check("select pipe setup", 0);
+        return;
+    }
+    FD_ZERO(&reads);
+    FD_ZERO(&writes);
+    FD_SET(fds[0], &reads);
+    FD_SET(STDIN, &reads);
+    FD_CLR(STDIN, &reads);
+    FD_SET(fds[1], &writes);
+    check("select ready sets", select(fds[1] + 1, &reads, &writes, NULL, &now) == 1 &&
+          !FD_ISSET(fds[0], &reads) && FD_ISSET(fds[1], &writes));
+    FD_SET(fds[0], &reads);
+    check("select timeout clears the input set",
+          select(fds[0] + 1, &reads, NULL, NULL, &tiny) == 0 &&
+          !FD_ISSET(fds[0], &reads) && tiny.tv_usec == 1);
+    FD_SET(fds[0], &reads);
+    check("select counts ready bits",
+          try_write(fds[1], "q", 1) == 1 &&
+          select(FD_SETSIZE, &reads, &writes, NULL, NULL) == 2 &&
+          FD_ISSET(fds[0], &reads) && FD_ISSET(fds[1], &writes) &&
+          try_read(fds[0], &byte, 1) == 1 && byte == 'q');
+    (void)close(fds[1]);
+    check("select closed fd preserves input sets",
+          is_error(select(FD_SETSIZE, &reads, &writes, NULL, &now), SYSCALL_EBADF) &&
+          FD_ISSET(fds[0], &reads) && FD_ISSET(fds[1], &writes));
+    check("select reports EOF as readable",
+          select(FD_SETSIZE, &reads, NULL, NULL, &now) == 1 &&
+          FD_ISSET(fds[0], &reads) && try_read(fds[0], &byte, 1) == 0);
+    FD_ZERO(&writes);
+    FD_SET(fds[0], &writes);
+    check("hangup cannot appear as a timeout on an infinite wait",
+          select(FD_SETSIZE, NULL, &writes, NULL, NULL) == 1 &&
+          FD_ISSET(fds[0], &writes) &&
+          is_error(try_write(fds[0], "x", 1), SYSCALL_EBADF));
+    (void)close(fds[0]);
+    int fd = open("/readme.txt", O_RDONLY);
+    if (fd >= 0) {
+        FD_ZERO(&reads);
+        FD_SET(fd, &reads);
+        writes = reads;
+        check("select counts a file once per set",
+              select(fd + 1, &reads, &writes, NULL, &now) == 2 &&
+              FD_ISSET(fd, &reads) && FD_ISSET(fd, &writes));
+        (void)close(fd);
+    } else {
+        check("select regular file setup", 0);
+    }
+    check("select bounds and unsupported events",
+          is_error(select(-1, NULL, NULL, NULL, &now), SYSCALL_EINVAL) &&
+          is_error(select(FD_SETSIZE + 1, NULL, NULL, NULL, &now), SYSCALL_EINVAL) &&
+          is_error(select(0, NULL, NULL, NULL, &invalid), SYSCALL_EINVAL) &&
+          is_error(select(0, NULL, NULL, NULL, &overflow), SYSCALL_EINVAL) &&
+          is_error(select(FD_SETSIZE, NULL, NULL, &reads, &now), SYSCALL_EINVAL));
+}
+
+static void test_poll_descriptors(void) {
+    int fd = open("/readme.txt", O_RDONLY);
+    struct pollfd fds[POLL_MAX_FDS] = {
+        {-1, POLLIN, -1}, {99, 0, 0}, {fd, POLLIN, 0},
+        {fd, 0, -1}, {STDOUT, POLLOUT, 0}
+    };
+
+    check("poll ignores negative fds and reports invalid ones",
+          poll(fds, 5, 0) == 3 && fds[0].revents == 0 &&
+          fds[1].revents == POLLNVAL && fds[2].revents == POLLIN &&
+          fds[3].revents == 0 && fds[4].revents == POLLOUT);
+    char byte;
+    check("poll file positioned at EOF", lseek(fd, 0, SYS_SEEK_END) > 0 &&
+          try_read(fd, &byte, 1) == 0);
+    for (uint32_t i = 0; i < POLL_MAX_FDS; i++) {
+        fds[i] = (struct pollfd){fd, POLLIN, 0};
+    }
+    check("poll counts each entry at EOF",
+          poll(fds, POLL_MAX_FDS, 0) == (int)POLL_MAX_FDS &&
+          fds[POLL_MAX_FDS - 1].revents == POLLIN);
+    (void)close(fd);
+    check("poll reports a closed descriptor",
+          poll(fds, 1, 0) == 1 && fds[0].revents == POLLNVAL);
+    check("poll length bound",
+          is_error(poll(fds, POLL_MAX_FDS + 1, 0), SYSCALL_EINVAL) &&
+          is_error(poll(fds, UINT32_MAX, 0), SYSCALL_EINVAL));
+}
+
+static void test_poll_pipe(void) {
+    static char data[4096];
+    int fds[2];
+
+    if (pipe(fds) < 0) {
+        check("poll pipe creation", 0);
+        return;
+    }
+    struct pollfd ends[] = {{fds[0], POLLIN, -1}, {fds[1], POLLOUT, -1}};
+    check("poll empty pipe", poll(ends, 2, 0) == 1 &&
+          !ends[0].revents && ends[1].revents == POLLOUT);
+    check("poll full pipe", write(fds[1], data, sizeof(data)) == sizeof(data) &&
+          poll(ends, 2, 0) == 1 && ends[0].revents == POLLIN && !ends[1].revents);
+    check("poll after freeing one byte", read(fds[0], data, 1) == 1 &&
+          poll(ends, 2, 0) == 2 && ends[1].revents == POLLOUT);
+    (void)close(fds[1]);
+    check("poll hangup preserves buffered input",
+          poll(ends, 1, 0) == 1 && ends[0].revents == (POLLIN | POLLHUP) &&
+          read(fds[0], data, sizeof(data)) == (int)sizeof(data) - 1);
+    ends[0].events = 0;
+    check("poll hangup needs no subscription",
+          poll(ends, 1, 0) == 1 && ends[0].revents == POLLHUP);
+    (void)close(fds[0]);
+
+    if (pipe(fds) < 0) {
+        check("poll closed reader setup", 0);
+        return;
+    }
+    (void)close(fds[0]);
+    struct pollfd output = {fds[1], 0, 0};
+    check("poll no readers", poll(&output, 1, 0) == 1 &&
+          output.revents == POLLERR);
+    (void)close(fds[1]);
+}
+
+static void test_poll_wait(void) {
+    struct sys_sysinfo before;
+    struct sys_sysinfo after;
+    int fds[2];
+    uint32_t status = 1;
+    char byte;
+
+    if (pipe(fds) < 0) {
+        check("poll wait setup", 0);
+        return;
+    }
+    struct pollfd input[] = {{STDIN, POLLIN, -1}, {fds[0], POLLIN, -1}};
+    (void)sysinfo(&before);
+    int count = poll(input, 2, 41);
+    (void)sysinfo(&after);
+    check("poll timeout clears stale results",
+          count == 0 && !input[0].revents && !input[1].revents &&
+          after.uptime_ticks - before.uptime_ticks >= 6);
+    check("poll without descriptors", poll(NULL, 0, 0) == 0 &&
+          poll(NULL, 0, 10) == 0);
+
+    int child = fork();
+    if (child == 0) {
+        (void)sleep_ms(50);
+        exit(write(fds[1], "z", 1) == 1 ? 0 : 1);
+    }
+    (void)close(fds[1]);
+    (void)sysinfo(&before);
+    count = poll(input, 2, 5000);
+    (void)sysinfo(&after);
+    check("poll wakes for the second descriptor before the deadline",
+          count == 1 && !input[0].revents && (input[1].revents & POLLIN) &&
+          after.uptime_ticks - before.uptime_ticks < 500 &&
+          read(fds[0], &byte, 1) == 1 && byte == 'z');
+    check("polling child exited", child > 0 &&
+          waitpid(child, &status, 0) == child && status == 0);
+    (void)close(fds[0]);
+}
+
+/* The host driver supplies a line, then Ctrl-D, while poll sleeps. */
+static int test_poll_console(void) {
+    struct pollfd input = {STDIN, POLLIN, 0};
+    char line[16];
+
+    printf("waiting for line\n");
+    check("poll console line", poll(&input, 1, -1) == 1 &&
+          input.revents == POLLIN && read(STDIN, line, sizeof(line)) == 5 &&
+          memcmp(line, "line\n", 5) == 0);
+    printf("waiting for EOF\n");
+    check("poll console EOF", poll(&input, 1, -1) == 1 &&
+          input.revents == POLLIN && read(STDIN, line, sizeof(line)) == 0 &&
+          poll(&input, 1, 0) == 0);
+    return failures;
 }
 
 static void test_processes(void) {
@@ -433,7 +732,8 @@ static void test_bad_pointers(void) {
     static const uint32_t bad[] = {0, 0x1000, 0x7FFFFFFF, 0xBFFFFFFE,
                                    0xC0000000, 0xFFFFFFFF};
     static const uint32_t with_pointer[] = {
-        SYS_PUTS, SYS_OPEN, SYS_UNLINK, SYS_EXEC, SYS_SYSINFO, SYS_PIPE};
+        SYS_PUTS, SYS_OPEN, SYS_UNLINK, SYS_EXEC, SYS_SYSINFO, SYS_PIPE,
+        SYS_CHMOD};
     int ok = 1;
 
     for (uint32_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
@@ -441,15 +741,21 @@ static void test_bad_pointers(void) {
              j++) {
             ok &= refuses(with_pointer[j], bad[i], 0, 0);
         }
+        ok &= refuses(SYS_POLL, bad[i], 1, 0);
+        ok &= refuses(SYS_TRY_READ, STDIN, bad[i], 8);
+        ok &= refuses(SYS_TRY_WRITE, STDOUT, bad[i], 8);
         ok &= refuses(SYS_READDIR, 0, bad[i], 0);
         ok &= refuses(SYS_PROCINFO, 0, bad[i], 0);
         ok &= refuses(SYS_WRITE, STDOUT, bad[i], 8);
         ok &= refuses(SYS_READ, STDIN, bad[i], 8);
         ok &= refuses(SYS_STAT, (uint32_t)"/init", bad[i], 0);
+        ok &= refuses(SYS_COPYFILE, bad[i], (uint32_t)"/ut.dst", 0);
+        ok &= refuses(SYS_COPYFILE, (uint32_t)"/init", bad[i], 0);
     }
     check("bad pointers are refused", ok);
     check("output into code is refused",
           is_error(syscall3(SYS_SYSINFO, 0x40000000, 0, 0), SYSCALL_EFAULT));
+    check("poll requires writable results", refuses(SYS_POLL, 0x40000000, 1, 0));
     check("huge length is refused",
           is_error(syscall3(SYS_WRITE, STDOUT, 0x40000000, 0xFFFFFFFF),
                    SYSCALL_EFAULT));
@@ -512,17 +818,27 @@ static void test_long_line(void) {
     (void)unlink("/ut.out");
 }
 
-int main(void) {
+int main(int argc, char **argv) {
+    if (argc == 2 && strcmp(argv[1], "poll-console") == 0) {
+        return test_poll_console();
+    }
     uint32_t before = free_frames();
 
     test_files();
+    test_copyfile();
     test_growth();
     test_disk_full();
     test_descriptors();
     test_descriptor_limits();
+    test_credentials();
     test_background_input();
     test_pipe_stream();
     test_pipe_readers();
+    test_nonblocking_io();
+    test_select();
+    test_poll_descriptors();
+    test_poll_pipe();
+    test_poll_wait();
     test_processes();
     test_fork_limit();
     test_memory();

@@ -3,10 +3,11 @@
 #
 #   guest_disk.sh prepare IMAGE DISK PARTITION_LBA
 #   guest_disk.sh reset BUILD_DIR DISK
+#   guest_disk.sh upgrade IMAGE DISK PARTITION_LBA PROGRAM...
 #
 # prepare copies IMAGE the first time. After that it only refreshes the boot
 # sectors and the kernel, so files made in the guest stay. reset deletes DISK.
-# Neither accepts a DISK inside the build directory, which `make clean` deletes.
+# All commands refuse a DISK inside the build directory, which `make clean` deletes.
 set -euo pipefail
 
 fail() {
@@ -37,11 +38,11 @@ fcntl.lockf(open(sys.argv[1], "r+b"), fcntl.LOCK_EX | fcntl.LOCK_NB)' \
 
 command="${1:-}"
 case "$command" in
-  prepare) image="$2"; disk="$3"; partition_lba="$4"
+  prepare|upgrade) image="$2"; disk="$3"; partition_lba="$4"
     build_dir="$(dirname -- "$image")" ;;
   reset) build_dir="$2"; disk="$3" ;;
   *) fail "usage: guest_disk.sh prepare IMAGE DISK PARTITION_LBA |" \
-       "reset BUILD_DIR DISK" ;;
+       "reset BUILD_DIR DISK | upgrade IMAGE DISK PARTITION_LBA PROGRAM..." ;;
 esac
 
 # From here on DISK is the real file, whatever links and dots led to it. Parts
@@ -69,7 +70,9 @@ reset_command="make reset-disk DISK=$(printf %q "$disk")"
 # One launch or reset at a time, or two first launches would replace each
 # other's disk.
 mkdir -p -- "$build_dir"
-exec 9>"$build_dir/guest_disk.lock"
+# Lock the directory itself. Opening a lock file for writing could truncate
+# an unrelated file if someone had linked it to the lock path.
+exec 9<"$build_dir"
 flock 9
 
 if [ "$command" = reset ]; then
@@ -87,6 +90,13 @@ fi
 
 is_guest_disk "$image" ||
   fail "$image is not a complete disk image; run 'make -B all'"
+if [ "$command" = upgrade ]; then
+  [ -f "$disk" ] || fail "no guest disk to upgrade: $disk"
+  [ ! "$image" -ef "$disk" ] || fail "DISK must not be the build image"
+  shift 4
+  exec python3 tools/simplefs.py upgrade "$disk" "$image" \
+    --lba "$partition_lba" --programs "$@"
+fi
 if [ ! -e "$disk" ]; then
   [ -d "$(dirname -- "$disk")" ] ||
     fail "the directory for DISK does not exist: $(dirname -- "$disk")"

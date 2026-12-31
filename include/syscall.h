@@ -2,6 +2,7 @@
 #define SYSCALL_H
 
 #include <stdint.h>
+#include "file_mode.h"
 
 void syscall_init(void);
 uint32_t syscall_handler(uint32_t syscall_num, uint32_t arg1, uint32_t arg2, uint32_t arg3,
@@ -50,7 +51,28 @@ struct process *process_spawn_kernel(const char *path);
 #define SYS_SETPGID 33
 #define SYS_TCSETPGRP 34
 #define SYS_SYNC    35
-#define SYS_MAX     35
+#define SYS_COPYFILE 36
+#define SYS_POLL    37
+#define SYS_TRY_READ 38
+#define SYS_TRY_WRITE 39
+#define SYS_GETUID  40
+#define SYS_SETUID  41
+#define SYS_CHMOD   42
+#define SYS_MAX     42
+
+/* A poll result counts array entries with nonzero revents. */
+#define POLL_MAX_FDS 16u
+#define POLLIN       0x001
+#define POLLOUT      0x004
+#define POLLERR      0x008
+#define POLLHUP      0x010
+#define POLLNVAL     0x020
+
+struct pollfd {
+    int fd;
+    int16_t events;
+    int16_t revents;
+};
 
 /* waitpid options */
 #define WNOHANG     0x0001u

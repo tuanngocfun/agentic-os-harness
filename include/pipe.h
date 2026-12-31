@@ -28,6 +28,7 @@ int pipe_read(int handle, void *buffer, uint32_t count);
 int pipe_write(int handle, const void *buffer, uint32_t count);
 int pipe_close(int handle);
 int pipe_retain(int handle);
+int pipe_poll(int handle, int events);
 int pipe_handle_index(int handle);
 int pipe_handle_is_read(int handle);
 

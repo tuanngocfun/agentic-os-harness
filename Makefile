@@ -80,7 +80,7 @@ USERLAND_OBJ = $(BUILD_DIR)/userland.o
 KERNEL_OBJECTS = $(KERNEL_ENTRY_OBJ) $(ISR_OBJ) $(KERNEL_OBJ) $(VGA_OBJ) $(SERIAL_OBJ) $(STRING_OBJ) $(IDT_OBJ) $(KEYBOARD_OBJ) $(TIMER_OBJ) $(E820_OBJ) $(MEMORY_OBJ) $(FRAME_OBJ) $(ALLOCATOR_OBJ) $(RAMDISK_OBJ) $(SIMPLEFS_OBJ) $(VFS_OBJ) $(ELF_OBJ) $(GDT_OBJ) $(PAGING_OBJ) $(VM_OBJ) $(UACCESS_OBJ) $(TSS_OBJ) $(SYSCALL_OBJ) $(PROCESS_OBJ) $(SCHEDULER_OBJ) $(USERMODE_OBJ) $(PIPE_OBJ) $(ATA_OBJ) $(PARTITION_OBJ) $(CONSOLE_OBJ) $(POWER_OBJ) $(USERLAND_OBJ) $(SHELL_OBJ)
 
 # Every program is user/<name>.c linked with the small runtime in user/lib.
-USER_PROGRAMS = init sh ls cat echo wc rm cp hexdump ps kill sleep free uptime crash usertests leaks
+USER_PROGRAMS = init sh ls cat echo wc rm cp hexdump ps kill sleep free uptime crash usertests leaks id chmod runas
 USER_BUILD = $(BUILD_DIR)/user
 USER_ELFS = $(addprefix $(USER_BUILD)/,$(USER_PROGRAMS))
 USER_LIB_OBJS = $(USER_BUILD)/crt0.o $(USER_BUILD)/ulib.o
@@ -308,6 +308,9 @@ $(OS_IMG): $(BOOT_BIN) $(STAGE2_BIN) $(KERNEL_BIN) $(FS_IMG) | guard-paths
 guest-disk: $(OS_IMG)
 	@bash scripts/guest_disk.sh prepare "$(OS_IMG)" "$$DISK" "$(FS_PARTITION_LBA)"
 
+upgrade-disk: $(OS_IMG)
+	@bash scripts/guest_disk.sh upgrade "$(OS_IMG)" "$$DISK" "$(FS_PARTITION_LBA)" $(USER_PROGRAMS)
+
 reset-disk: guard-paths
 	@bash scripts/guest_disk.sh reset "$(BUILD_DIR)" "$$DISK"
 
@@ -468,6 +471,7 @@ test-simplefs:
 	@bash scripts/simplefs_test.sh
 
 test-guest-disk: $(OS_IMG)
+	@python3 -B scripts/upgrade_test.py
 	@bash scripts/guest_disk_test.sh
 
 clean: guard-paths
@@ -477,4 +481,4 @@ clean: guard-paths
 
 FORCE:
 
-.PHONY: all guard-paths guest-disk reset-disk run run-serial test test-deep test-boot test-shell test-marker-surface test-syscall test-exception test-exception-div0 test-exception-gpf test-exception-pagefault test-scheduler test-paging test-memory test-usermode test-timer test-timer-preemption test-allocator test-address-space test-syscall-negative test-syscall-file test-elf-loader test-process-syscall test-process-lifecycle test-exec-args test-process-fd test-e820-frame test-e820 test-ramdisk test-vfs test-scheduler-safety test-vm test-ipc test-red-team test-blue-team test-static-analysis test-qemu-preflight test-red-team-tooling test-meta-loop test-shell-io test-userland test-simplefs test-guest-disk clean FORCE
+.PHONY: all guard-paths guest-disk upgrade-disk reset-disk run run-serial test test-deep test-boot test-shell test-marker-surface test-syscall test-exception test-exception-div0 test-exception-gpf test-exception-pagefault test-scheduler test-paging test-memory test-usermode test-timer test-timer-preemption test-allocator test-address-space test-syscall-negative test-syscall-file test-elf-loader test-process-syscall test-process-lifecycle test-exec-args test-process-fd test-e820-frame test-e820 test-ramdisk test-vfs test-scheduler-safety test-vm test-ipc test-red-team test-blue-team test-static-analysis test-qemu-preflight test-red-team-tooling test-meta-loop test-shell-io test-userland test-simplefs test-guest-disk clean FORCE

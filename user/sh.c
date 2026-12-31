@@ -1,5 +1,6 @@
 /* Interactive shell: pipelines, redirection, background jobs, Ctrl-C. */
 #include "ulib.h"
+#include "job_commands.h"
 
 #define LINE_MAX     256
 #define KEY_INTERRUPT 0x03
@@ -331,9 +332,9 @@ static void reap_background(void) {
 
 static void print_help(void) {
     printf("Available commands:\n"
-           "  ls cat echo wc rm cp hexdump   files\n"
-           "  ps kill sleep                  processes\n"
-           "  free uptime version            system\n"
+           "  ls [-l] cat echo wc rm cp hexdump chmod  files\n"
+           "  ps kill sleep id runas                   processes\n"
+           "  free uptime version                      system\n"
            "  clear sync reboot poweroff exit\n"
            "Also: a | b   a < in   a > out   a >> out   a &   Ctrl-C   Ctrl-D\n"
            "Tests: usertests, crash, leaks\n");
@@ -376,9 +377,21 @@ static void run_line(const char *line) {
         return;
     }
     if (pipeline.count == 1 && !pipeline.background &&
-        !pipeline.stages[0].output && !pipeline.stages[0].input &&
-        run_builtin(&pipeline.stages[0])) {
-        return;
+        !pipeline.stages[0].output && !pipeline.stages[0].input) {
+        /* Keep recovery available even if fork cannot allocate a slot.
+         * Pipelines, redirections and background jobs still exec the tools. */
+        const struct stage *stage = &pipeline.stages[0];
+        if (strcmp(stage->argv[0], "ps") == 0) {
+            (void)command_ps();
+            return;
+        }
+        if (strcmp(stage->argv[0], "kill") == 0) {
+            (void)command_kill(stage->argc, stage->argv);
+            return;
+        }
+        if (run_builtin(stage)) {
+            return;
+        }
     }
     run_pipeline(&pipeline);
 }
@@ -431,6 +444,9 @@ int main(void) {
             printf("\n");
             return 0;
         }
+        /* A child may have exited while the prompt was waiting. Reclaim
+         * its slot before the next command needs to fork. */
+        reap_background();
         run_line(line);
     }
 }

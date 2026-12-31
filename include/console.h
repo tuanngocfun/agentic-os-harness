@@ -14,6 +14,7 @@
  */
 void console_init(void);
 int console_active(void);
+int console_readable(void);
 
 /* One input byte, from interrupt context (interrupts disabled). */
 void console_input(char c);

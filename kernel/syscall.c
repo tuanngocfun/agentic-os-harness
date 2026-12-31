@@ -70,6 +70,8 @@ static uint32_t syscall_from_vfs_status(int status) {
             return SYSCALL_EEXIST;
         case VFS_EBUSY:
             return SYSCALL_EBUSY;
+        case VFS_EPERM:
+            return SYSCALL_EPERM;
         default:
             return SYSCALL_EIO;
     }
@@ -383,6 +385,9 @@ static uint32_t syscall_exec(uint32_t path_ptr,
         status = exec_copy_vector(vectors, envp_ptr, 1);
     }
     if (status == SYSCALL_SUCCESS) {
+        status = syscall_from_vfs_status(vfs_check_exec(kernel_path, current->uid));
+    }
+    if (status == SYSCALL_SUCCESS) {
         status = exec_load_image(kernel_path, vectors, &image);
     }
     kfree(vectors);
@@ -442,12 +447,12 @@ static uint32_t syscall_open(uint32_t path_ptr, uint32_t flags, uint32_t caller_
         return SYSCALL_EFAULT;
     }
 
-    /* vfs_open() may create or empty the file, so nothing may fail after it. */
+    /* Opening may create or empty the file, so reserve capacity first. */
     status = process_fd_find_free(current);
     if (status < 0) {
         return syscall_from_vfs_status(status);
     }
-    status = vfs_open(path, vfs_flags);
+    status = vfs_open_as(path, vfs_flags, current->uid);
     if (status < 0) {
         return syscall_from_vfs_status(status);
     }
@@ -503,6 +508,9 @@ static uint32_t syscall_console_read(struct process *current,
     if (result != CONSOLE_WOULD_BLOCK) {
         return (uint32_t)result;
     }
+    if (!control) {
+        return SYSCALL_EAGAIN;
+    }
     process_begin_console_wait(current, buffer_ptr, count);
     return syscall_block(current, control);
 }
@@ -546,14 +554,7 @@ static uint32_t syscall_read(uint32_t fd, uint32_t buffer_ptr,
     }
     process_begin_pipe_wait(current, BLOCK_PIPE_READ, (int)fd,
                             buffer_ptr, count);
-    uint32_t resume_esp = scheduler_block_current((uint32_t)control->frame);
-    if (resume_esp == (uint32_t)control->frame) {
-        current->block_reason = BLOCK_NONE;
-        return SYSCALL_EAGAIN;
-    }
-    control->switch_requested = 1;
-    control->resume_esp = resume_esp;
-    return SYSCALL_SUCCESS;
+    return syscall_block(current, control);
 }
 
 static uint32_t syscall_write(uint32_t fd, uint32_t buffer_ptr,
@@ -602,14 +603,7 @@ static uint32_t syscall_write(uint32_t fd, uint32_t buffer_ptr,
     }
     process_begin_pipe_wait(current, BLOCK_PIPE_WRITE, (int)fd,
                             buffer_ptr, count);
-    uint32_t resume_esp = scheduler_block_current((uint32_t)control->frame);
-    if (resume_esp == (uint32_t)control->frame) {
-        current->block_reason = BLOCK_NONE;
-        return SYSCALL_EAGAIN;
-    }
-    control->switch_requested = 1;
-    control->resume_esp = resume_esp;
-    return SYSCALL_SUCCESS;
+    return syscall_block(current, control);
 }
 
 static uint32_t syscall_close(uint32_t fd, uint32_t caller_cs) {
@@ -674,13 +668,34 @@ static uint32_t syscall_readdir(uint32_t index, uint32_t entry_ptr) {
         SYSCALL_SUCCESS : SYSCALL_EFAULT;
 }
 
-static uint32_t syscall_unlink(uint32_t path_ptr) {
+static uint32_t syscall_copyfile(uint32_t source_ptr, uint32_t target_ptr,
+                                 uint32_t uid) {
+    char source[VFS_MAX_PATH];
+    char target[VFS_MAX_PATH];
+
+    if (syscall_copy_user_string(source, source_ptr, sizeof(source)) != VFS_SUCCESS ||
+        syscall_copy_user_string(target, target_ptr, sizeof(target)) != VFS_SUCCESS) {
+        return SYSCALL_EFAULT;
+    }
+    return syscall_from_vfs_status(vfs_copyfile_as(source, target, uid));
+}
+
+static uint32_t syscall_unlink(uint32_t path_ptr, uint32_t uid) {
     char path[VFS_MAX_PATH];
 
     if (syscall_copy_user_string(path, path_ptr, sizeof(path)) != VFS_SUCCESS) {
         return SYSCALL_EFAULT;
     }
-    return syscall_from_vfs_status(vfs_unlink(path));
+    return syscall_from_vfs_status(vfs_unlink_as(path, uid));
+}
+
+static uint32_t syscall_chmod(uint32_t path_ptr, uint32_t mode, uint32_t uid) {
+    char path[VFS_MAX_PATH];
+
+    if (syscall_copy_user_string(path, path_ptr, sizeof(path)) != VFS_SUCCESS) {
+        return SYSCALL_EFAULT;
+    }
+    return syscall_from_vfs_status(vfs_chmod(path, mode, uid));
 }
 
 static uint32_t syscall_lseek(const struct process *current, uint32_t fd,
@@ -773,6 +788,42 @@ static uint32_t syscall_tcsetpgrp(struct process *current, uint32_t pgid) {
     return SYSCALL_SUCCESS;
 }
 
+static uint32_t syscall_poll(struct process *current, uint32_t user_fds,
+                             uint32_t count, int32_t timeout_ms,
+                             struct syscall_dispatch_control *control) {
+    uint32_t size;
+    uint32_t ready;
+
+    if (count > POLL_MAX_FDS) {
+        return SYSCALL_EINVAL;
+    }
+    size = count * sizeof(struct pollfd);
+    if (size && (copy_from_user(current->poll_fds, user_fds, size) !=
+                     UACCESS_SUCCESS ||
+                 !is_user_pointer_writable(user_fds, size))) {
+        return SYSCALL_EFAULT;
+    }
+    ready = process_poll_scan(current, count);
+    if (ready || timeout_ms == 0) {
+        if (size && copy_to_user(user_fds, current->poll_fds, size) !=
+                        UACCESS_SUCCESS) {
+            return SYSCALL_EFAULT;
+        }
+        return ready;
+    }
+
+    current->block_reason = BLOCK_POLL;
+    current->blocked_buffer = user_fds;
+    current->blocked_count = count;
+    current->poll_timed = timeout_ms > 0;
+    if (current->poll_timed) {
+        /* The current tick may be almost over. Wait the requested number
+         * of whole ticks after it. Even INT32_MAX ms fits a signed delta. */
+        current->wake_tick = timer_get_ticks() + 1 + ((uint32_t)timeout_ms + 9) / 10;
+    }
+    return syscall_block(current, control);
+}
+
 static uint32_t syscall_sleep(struct process *current, uint32_t milliseconds,
                               struct syscall_dispatch_control *control) {
     uint32_t ticks = milliseconds / 10 + (milliseconds % 10 != 0);
@@ -808,7 +859,24 @@ static uint32_t syscall_userland(uint32_t syscall_num, uint32_t arg1,
         case SYS_READDIR:
             return syscall_readdir(arg1, arg2);
         case SYS_UNLINK:
-            return syscall_unlink(arg1);
+            return syscall_unlink(arg1, current->uid);
+        case SYS_COPYFILE:
+            return syscall_copyfile(arg1, arg2, current->uid);
+        case SYS_POLL:
+            return syscall_poll(current, arg1, arg2, (int32_t)arg3, control);
+        case SYS_CHMOD:
+            return syscall_chmod(arg1, arg2, current->uid);
+        case SYS_GETUID:
+            return current->uid;
+        case SYS_SETUID:
+            if (arg1 > FILE_UID_MAX) {
+                return SYSCALL_EINVAL;
+            }
+            if (current->uid != 0 && current->uid != arg1) {
+                return SYSCALL_EPERM;
+            }
+            current->uid = arg1;
+            return SYSCALL_SUCCESS;
         case SYS_SLEEP:
             return syscall_sleep(current, arg1, control);
         case SYS_YIELD:
@@ -823,12 +891,14 @@ static uint32_t syscall_userland(uint32_t syscall_num, uint32_t arg1,
         case SYS_SYSINFO:
             return syscall_sysinfo(arg1);
         case SYS_REBOOT:
-            if (arg1 == SYS_REBOOT_RESTART) {
-                power_restart();
-            } else if (arg1 == SYS_REBOOT_POWEROFF) {
-                power_off();
+            if (arg1 != SYS_REBOOT_RESTART && arg1 != SYS_REBOOT_POWEROFF) {
+                return SYSCALL_EINVAL;
             }
-            return SYSCALL_EINVAL;
+            if (current->uid != 0) {
+                return SYSCALL_EPERM;
+            }
+            power_shutdown(arg1 == SYS_REBOOT_RESTART ? POWER_RESTART : POWER_OFF);
+            return SYSCALL_EIO;
         case SYS_SETPGID:
             return syscall_setpgid(current, arg1, arg2);
         case SYS_TCSETPGRP:
@@ -1243,6 +1313,14 @@ static uint32_t syscall_handle(uint32_t syscall_num,
         case SYS_WRITE:
             return syscall_write(arg1, arg2, arg3, caller_cs, control);
 
+        /* Without a dispatch frame these operations can never park a task.
+         * Return EAGAIN if another reader/writer won the race after poll. */
+        case SYS_TRY_READ:
+            return syscall_read(arg1, arg2, arg3, caller_cs, NULL);
+
+        case SYS_TRY_WRITE:
+            return syscall_write(arg1, arg2, arg3, caller_cs, NULL);
+
         case SYS_CLOSE:
             return syscall_close(arg1, caller_cs);
 
@@ -1547,7 +1625,9 @@ static uint32_t syscall_handle(uint32_t syscall_num,
                 return SYSCALL_EINVAL;
             }
 
-            if (target->is_protected) {
+            struct process *current = process_get_current();
+            if (!current || target->is_protected ||
+                (current->uid != 0 && current->uid != target->uid)) {
                 return SYSCALL_EPERM;
             }
 
@@ -1577,6 +1657,11 @@ static uint32_t syscall_handle(uint32_t syscall_num,
         case SYS_LSEEK:
         case SYS_READDIR:
         case SYS_UNLINK:
+        case SYS_COPYFILE:
+        case SYS_POLL:
+        case SYS_CHMOD:
+        case SYS_GETUID:
+        case SYS_SETUID:
         case SYS_SLEEP:
         case SYS_YIELD:
         case SYS_PROCINFO:

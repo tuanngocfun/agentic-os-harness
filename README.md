@@ -5,15 +5,21 @@ in QEMU into a user-mode shell. It is not production software.
 
 ## Features done
 
-Each feature has a test. All of them boot the system in QEMU, except
-`test-simplefs`, which runs the kernel's filesystem code on the host. The tests
-prove what they check on one emulated machine, not that no bugs are left.
+The runtime tests boot the system in QEMU. Host tests exercise SimpleFS and
+pipe code under sanitizers and check the disk upgrade tool with Python. These
+results cover the cases listed below on one emulated machine.
 
 | Feature | Test |
 |---|---|
 | Two-stage bootloader, protected mode, shell on screen and keyboard | `make test` |
 | User-mode system: `/init`, a shell with pipes, redirection, background jobs, and Ctrl-C | `make test-userland` |
-| Programs: `ls cat echo wc rm cp hexdump ps kill sleep free uptime` | `make test-userland` |
+| Programs include `ls cat echo wc rm cp hexdump ps kill sleep free uptime id chmod runas` | `make test-userland` |
+| Standalone `ps` and `kill` work with all 16 process slots occupied | `make test-userland` |
+| Numeric user IDs and persistent owner and other file permissions | `make test-simplefs test-userland` |
+| `poll`, `select` and nonblocking transfers on pipes and the console | `make test-ipc test-userland` |
+| `cp` keeps an existing target on insufficient space, read errors and rejected writes | `make test-simplefs test-userland` |
+| A failed final flush cancels shutdown or reboot and allows retry | `make test-userland` |
+| Update programs on a copy of an existing guest disk | `make test-guest-disk` |
 | Files on disk that survive a clean reboot; a damaged disk is left untouched | `make test-userland` |
 | Your disk survives `make run`, rebuilds, and `make clean` | `make test-guest-disk` |
 | A disk write that fails without storing anything is reported and damages no other file | `make test-simplefs`, `test-userland` |
@@ -31,16 +37,19 @@ prove what they check on one emulated machine, not that no bugs are left.
 | Rescue shell inside the kernel, used when user mode cannot start | `make test-shell-io` |
 | 22 known attacks and faults blocked | `make test-red-team`, `test-red-team-tooling`, `test-userland` |
 
-## Not done
+## Limits
 
-Networking, graphics, more than one CPU, swap, users and file permissions, full
-POSIX signals, and `select`/`poll`. The filesystem is flat, holds at most 32
-files in 2 MB, and can lose recent writes if power is cut. If a write
-fails halfway, some of the 512-byte sectors it was replacing are new and the
-rest are still old. A disk that reports an error but stores the data anyway can
-make two files share sectors. `poweroff` and `reboot` do not report a failed
-final flush; run `sync` first to see one. `cp` deletes its target when it fails
-halfway, even if that file existed before.
+Networking, graphics, multiple CPUs, swap, full POSIX signal handling, logins
+and groups are still missing. SimpleFS is flat, with up to 32 files in 2 MB.
+A power cut can lose data. Ordinary writes that fail partway through can leave
+a mix of old and new sectors.
+
+`cp` needs a closed destination and enough contiguous free space to hold the
+entire new file alongside the old one. It switches the directory entry only
+after copying the data. If a failed directory write may have changed the
+sector, SimpleFS stops serving files until remount. Reboot and check the disk
+in that case. A device that stored the change despite reporting failure may
+show the new file after reboot.
 
 ## Try it
 
@@ -56,11 +65,23 @@ make run           # shell in a QEMU window
 
 Type `help` for the commands and `poweroff` to leave.
 
-Your files live in `disk.img`, which the first launch creates. Later launches
-update the boot code and kernel on it and leave its programs and files alone, so
-after changing something in `user/` you need `make reset-disk`. That deletes the
-disk **with all your files**; no other `make` command does. Use `DISK=other.img`
-for a second disk.
+### Update a guest disk
+
+The first launch creates `disk.img`. Later launches refresh the kernel and
+boot code while keeping installed programs and guest files. After changing
+`user/`, stop the guest and install the new programs on a separate disk.
+
+```bash
+make upgrade-disk                  # disk.img -> disk.upgraded.img
+make run-serial DISK=disk.upgraded.img
+```
+
+For a custom disk, use `make upgrade-disk DISK=other.img`. The new image
+replaces **every name in `USER_PROGRAMS`** with the built version, including
+`id`, `chmod` and `runas`. It preserves the contents, owner and mode of all
+other files. The original stays untouched. The command refuses to overwrite an
+existing output or publish an image that cannot fit the files. Only use
+`make reset-disk` if you want to **delete the entire selected guest disk**.
 
 `DISK` must end in `.img`, be a regular file or not exist yet, and lie in an
 existing directory outside `build/`, because `make clean` deletes everything in
@@ -69,11 +90,56 @@ that is read-only or that a running guest is using is refused, and `reset-disk`
 deletes only files that look like a disk made by `make run`. The name is taken
 literally, `$` included, but make drops spaces in front of it.
 
+### Try file permissions
+
+The initial shell runs as UID 0, which can access every file. Try these
+commands in the guest. Entering the second shell before using redirection
+makes that shell create the file as UID 42.
+
+```text
+runas 42 sh
+id
+echo hello > note
+chmod 600 note
+exit
+ls -l
+runas 43 cat note
+runas 42 cat note
+```
+
+UID 43 should see a permission error and UID 42 should see `hello`. UIDs
+range from 0 to 65535. Only UID 0 can change identity or shut down the OS.
+A nonzero UID can signal only processes of the same UID. A process keeps its
+UID across fork and exec. The original shell keeps its own UID.
+
+New files default to mode 644. Older untagged files and the supplied programs
+use UID 0 and mode 755. `chmod` stores three octal digits. The first and last
+control owner and other access. The middle digit is stored for display.
+Only the owner and UID 0 can remove a file or change its mode. Replacing a file
+with `cp` retains the target's ownership and mode.
+
+These checks teach file access. They provide no login or terminal isolation.
+Open descriptors retain their rights across a UID change. For example,
+`runas 42 echo text > note` opens `note` as the invoking shell's UID.
+
+### Wait for I/O
+
+The interfaces in `user/lib/ulib.h` support up to 16 descriptors per call.
+`poll` checks pipes, console input and regular files. A negative millisecond
+timeout waits indefinitely. `select` takes read and write sets and an optional
+`timeval`. Its exception set must be empty or null. The kernel samples waiting
+tasks every 10 ms. A ready descriptor can change before the next operation.
+Use `try_read` or `try_write` to get `SYSCALL_EAGAIN` when a transfer would
+block. Regular files use synchronous disk I/O.
+
+### Run the tests
+
 The tests require QEMU 4.2.1 and check its firmware files:
 
 ```bash
 export QEMU_BIOS_DIR=/path/to/qemu/share/qemu
 make test test-userland     # quick
+make test-simplefs test-ipc test-guest-disk  # host and guest regressions
 make test-deep              # every feature on its own
 make test-static-analysis   # compiler warnings and cppcheck
 make test-meta-loop         # known attacks, and claims match the tests

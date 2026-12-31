@@ -2,8 +2,8 @@ profile_version: "2026-06-21"
 profile_name: "mimo-v2.5pro-os-harness-profile"
 project_phase: "boot_to_shell_proven_stage2_preemptive_memory_ramdisk_vfs_simplefs_file_syscalls_elf_loader_process_lifecycle_per_process_fds_marker_trust_exec_args_red_blue_qemu_evidence_cow_demand_guard_vm"
 source_of_truth: true
-status_last_verified: "2026-12-25"
-userland_last_verified: "2026-12-25"
+status_last_verified: "2026-12-31"
+userland_last_verified: "2026-12-31"
 
 scope_limits:
   broad_safety_proven: false
@@ -11,10 +11,10 @@ scope_limits:
   unproven:
     - "swap"
     - "full_posix_signal_handlers_and_masks"
-    - "pipe_nonblocking_select_poll"
+    - "full_posix_io_multiplexing_and_async_disk_io"
     - "smp_safe_scheduling"
     - "crash_consistent_storage"
-    - "users_and_file_permissions"
+    - "authenticated_logins_groups_and_terminal_isolation"
     - "graphics"
     - "networking"
     - "broad_adversarial_security"
@@ -127,6 +127,13 @@ claim_status:
   persistent_storage: "claimable_across_clean_reboot_with_userland_end_to_end_test"
   guest_disk: "claimable_with_guest_disk_test"
   stack_growth: "claimable_up_to_64_kib_with_userland_end_to_end_test"
+  io_readiness: "bounded_poll_read_write_select_and_try_io_with_userland_and_ipc_tests"
+  numeric_users: "uid_drop_inheritance_and_signal_limits_with_userland_test"
+  file_permissions: "owner_and_other_access_with_simplefs_and_userland_tests"
+  safe_copy: "staged_replacement_on_reported_io_failures_with_simplefs_and_userland_tests"
+  shutdown: "flush_failure_and_retry_with_userland_test"
+  shell_recovery: "standalone_ps_kill_at_process_limit_with_userland_test"
+  disk_upgrade: "separate_image_with_guest_disk_test"
   networking: "not_started"
 
 fast_gates:
@@ -169,6 +176,7 @@ deep_gates:
   - "vfs_simplefs_runtime_test"
   - "shell_command_io_stable_test"
   - "make test-userland"
+  - "make test-ipc"
   - "make test-simplefs"
   - "make test-guest-disk"
 
@@ -216,6 +224,7 @@ routes:
       - "scripts/userland_driver.py"
       - "scripts/guest_disk.sh"
       - "scripts/guest_disk_test.sh"
+      - "scripts/upgrade_test.py"
       - "scripts/simplefs_host.c"
       - "scripts/simplefs_test.py"
       - "scripts/simplefs_test.sh"
@@ -239,6 +248,7 @@ routes:
       - "vga_shell_text_check"
   advanced_core:
     allowed_paths:
+      - "kernel/pipe.c"
       - "kernel/idt.c"
       - "kernel/isr.asm"
       - "kernel/timer.c"
