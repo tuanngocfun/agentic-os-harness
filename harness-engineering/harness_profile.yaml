@@ -14,7 +14,7 @@ scope_limits:
     - "full_posix_io_multiplexing_and_async_disk_io"
     - "smp_safe_scheduling"
     - "crash_consistent_storage"
-    - "authenticated_logins_groups_and_terminal_isolation"
+    - "authenticated_logins_supplementary_groups_and_terminal_isolation"
     - "graphics"
     - "networking"
     - "broad_adversarial_security"
@@ -129,7 +129,12 @@ claim_status:
   stack_growth: "claimable_up_to_64_kib_with_userland_end_to_end_test"
   io_readiness: "bounded_poll_read_write_select_and_try_io_with_userland_and_ipc_tests"
   numeric_users: "uid_drop_inheritance_and_signal_limits_with_userland_test"
-  file_permissions: "owner_and_other_access_with_simplefs_and_userland_tests"
+  file_permissions: "owner_primary_group_and_other_access_with_simplefs_and_userland_tests"
+  primary_group: "gid_drop_and_persistence_with_userland_and_guest_disk_tests"
+  ordered_overwrite: "single_write_under_atomic_sector_and_flush_model_with_simplefs_and_userland_tests"
+  exit_reclamation: "64_child_heap_and_descriptor_cycles_with_userland_test"
+  build_inventory: "guest_hashes_and_builder_versions_with_foundations_test"
+  section_collection: "paired_links_and_elf_layout_with_link_and_userland_tests"
   safe_copy: "staged_replacement_on_reported_io_failures_with_simplefs_and_userland_tests"
   shutdown: "flush_failure_and_retry_with_userland_test"
   shell_recovery: "standalone_ps_kill_at_process_limit_with_userland_test"
@@ -147,6 +152,8 @@ fast_gates:
 
 deep_gates:
   - "make test-deep"
+  - "make test-foundations"
+  - "make test-link"
   - "make test-vm"
   - "cow_demand_guard_and_rollback_runtime_test"
   - "marker_surface_default_enosys_runtime_test"
@@ -198,8 +205,21 @@ routes:
     required_gates:
       - "check_harness_contract"
       - "git_preflight"
+  build_inventory:
+    allowed_paths:
+      - ".dockerignore"
+      - ".github/workflows/test.yml"
+      - "tools/build_inventory.py"
+      - "tools/rank_designs.py"
+      - "scripts/foundations_test.py"
+      - "harness-engineering/design_votes.json"
+    required_gates:
+      - "make test-foundations"
+      - "make test-qemu-preflight"
   bootloader:
     allowed_paths:
+      - "scripts/link_test.py"
+      - "user/lib/user.ld"
       - "boot/"
       - "Makefile"
       - "linker.ld"
@@ -208,6 +228,7 @@ routes:
     required_gates:
       - "make all"
       - "make test"
+      - "make test-link"
       - "sector_count_check"
       - "early_qemu_exit_check"
   userland:
