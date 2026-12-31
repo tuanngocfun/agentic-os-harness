@@ -122,16 +122,16 @@ python3 tools/simplefs.py cat "$OS_IMG" ut.patch --lba "$FS_PARTITION_LBA" |
   cmp - <(sed '1s/^Welcome/WXlcome/' user/root/readme.txt) ||
   fail "host did not recover the retried overwrite"
 
-# Allow the copy and the appended byte. Reject the new length's flush.
+# Allow the copy and the appended line. Reject the new length's flush.
 cp "$SOURCE_IMG" "$OS_IMG" || fail "cannot copy the image"
 { after_flushes 3; fail_flush_rule 3; } > "$work/append-error.conf" ||
   fail "cannot prepare append error"
 DRIVE="blkdebug:$work/append-error.conf:$OS_IMG" run_scenario append-error
 run_scenario append-recovery
 
-# Opening a new file commits its directory entry. Echo's argument and
-# newline each need two flushes, one for data and one for the length.
-echo_flushes=5
+# Creating the file commits its entry. Echo then writes the whole line
+# with one data flush and one directory flush.
+echo_flushes=3
 
 # Make the first file after the programs and the last directory sector unreadable
 # once the guest has run sync.

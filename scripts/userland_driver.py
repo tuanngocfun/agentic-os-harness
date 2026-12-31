@@ -725,7 +725,7 @@ def scenario_append_error(machine):
     boot(machine)
     expect_equal("create a durable copy", machine.run("cp readme.txt durable"), "")
     expect_equal("failed append publication reaches the writer",
-                 machine.run("echo >> durable"), "write error: input/output error\n")
+                 machine.run("echo whole line >> durable"), "write error: input/output error\n")
     expect_equal("retry flush on the same disk", machine.run("sync"), "")
     expect_equal("sync alone cannot restore the allocation map",
                  machine.run("cat durable"), "sh: cat: input/output error\n")
@@ -738,7 +738,7 @@ def scenario_append_recovery(machine):
     boot(machine)
     machine.wait_marker("ROOT_DISK_OK")
     with open("user/root/readme.txt", encoding="utf-8") as source:
-        expected = source.read() + "\n"
+        expected = source.read() + "whole line\n"
     expect_equal("remount recovers the flushed append", machine.run("cat durable"), expected)
     expect_equal("append after remount", machine.run("echo next >> durable"), "")
     expect_equal("remount allows further changes", machine.run("cat durable"), expected + "next\n")
