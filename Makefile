@@ -29,7 +29,10 @@ KERNEL_LOG ?= $(BUILD_DIR)/kernel.log
 KERNEL_DEFINES ?=
 # Any *_SELFTEST build keeps its root on the ramdisk and skips userland.
 SELFTEST_FLAG = $(if $(findstring _SELFTEST,$(KERNEL_DEFINES)),-DKERNEL_SELFTEST)
-CFLAGS = -ffreestanding -fno-builtin -fno-stack-protector \
+# Let the linker remove unused functions and objects from each static image.
+SECTION_CFLAGS = -ffunction-sections -fdata-sections
+SECTION_LDFLAGS = -Wl,--gc-sections
+CFLAGS = $(SECTION_CFLAGS) -ffreestanding -fno-builtin -fno-stack-protector \
          -fno-pic -fno-pie -Wall -Wextra -Iinclude -MMD -MP $(KERNEL_DEFINES) $(SELFTEST_FLAG) -c
 LDFLAGS = -T linker.ld -ffreestanding -nostdlib -Wl,--build-id=none
 LIBS = -lgcc
@@ -84,14 +87,17 @@ USER_PROGRAMS = init sh ls cat echo wc rm cp hexdump ps kill sleep free uptime c
 USER_BUILD = $(BUILD_DIR)/user
 USER_ELFS = $(addprefix $(USER_BUILD)/,$(USER_PROGRAMS))
 USER_LIB_OBJS = $(USER_BUILD)/crt0.o $(USER_BUILD)/ulib.o
-USER_CFLAGS = -std=gnu11 -Os -ffreestanding -fno-builtin -fno-stack-protector \
+USER_CFLAGS = $(SECTION_CFLAGS) -std=gnu11 -Os -ffreestanding -fno-builtin -fno-stack-protector \
               -fno-pic -fno-pie -mno-sse -mno-mmx -msoft-float -Wall -Wextra -Werror \
               -Iinclude -I$(USER_DIR)/lib -MMD -MP
+USER_LDFLAGS = -T $(USER_DIR)/lib/user.ld -ffreestanding -nostdlib \
+               -Wl,--build-id=none -Wl,-z,max-page-size=4096 -s
 ROOT_FILES = $(USER_DIR)/root/readme.txt
 FS_IMG = $(BUILD_DIR)/root.img
 KERNEL_ELF = $(BUILD_DIR)/kernel.elf
 KERNEL_BIN = $(BUILD_DIR)/kernel.bin
 KERNEL_DEFINES_STAMP = $(BUILD_DIR)/kernel_defines.stamp
+USER_FLAGS_STAMP = $(BUILD_DIR)/user_flags.stamp
 OS_IMG = $(BUILD_DIR)/os.img
 
 all: guard-paths $(OS_IMG)
@@ -107,10 +113,15 @@ guard-paths:
 	@test "$(STAGE2_RESERVED_SECTORS)" = "32" || { echo "ERROR: STAGE2_RESERVED_SECTORS must be 32"; exit 1; }
 	@test "$(KERNEL_LBA_START)" = "33" || { echo "ERROR: KERNEL_LBA_START must be 33"; exit 1; }
 
-$(KERNEL_DEFINES_STAMP): FORCE | guard-paths
+# Invalidate old objects when the compiler or linker flags change. Keep the
+# stamps separate so a kernel selftest does not invalidate user programs.
+$(KERNEL_DEFINES_STAMP): export BUILD_FLAGS = $(CC) $(CFLAGS) $(LDFLAGS) $(SECTION_LDFLAGS) $(LIBS)
+$(USER_FLAGS_STAMP): export BUILD_FLAGS = $(CC) $(USER_CFLAGS) $(USER_LDFLAGS) $(SECTION_LDFLAGS) $(LIBS) $(USER_PROGRAMS)
+
+$(KERNEL_DEFINES_STAMP) $(USER_FLAGS_STAMP): FORCE | guard-paths
 	@mkdir -p $(BUILD_DIR)
-	@tmp="$(KERNEL_DEFINES_STAMP).tmp"; \
-	printf '%s\n' "$(KERNEL_DEFINES)" > "$$tmp"; \
+	@set -e; tmp="$@.tmp"; \
+	printf '%s\n' "$$BUILD_FLAGS" > "$$tmp"; \
 	if [ ! -f "$@" ] || ! cmp -s "$$tmp" "$@"; then \
 		mv "$$tmp" "$@"; \
 	else \
@@ -268,17 +279,16 @@ $(USER_BUILD)/crt0.o: $(USER_DIR)/lib/crt0.asm
 	@mkdir -p $(USER_BUILD)
 	$(NASM) -f elf32 $< -o $@
 
-$(USER_BUILD)/ulib.o: $(USER_DIR)/lib/ulib.c
+$(USER_BUILD)/ulib.o: $(USER_DIR)/lib/ulib.c $(USER_FLAGS_STAMP)
 	@mkdir -p $(USER_BUILD)
 	$(CC) $(USER_CFLAGS) -c $< -o $@
 
-$(USER_BUILD)/%.o: $(USER_DIR)/%.c
+$(USER_BUILD)/%.o: $(USER_DIR)/%.c $(USER_FLAGS_STAMP)
 	@mkdir -p $(USER_BUILD)
 	$(CC) $(USER_CFLAGS) -c $< -o $@
 
 $(USER_ELFS): $(USER_BUILD)/%: $(USER_BUILD)/%.o $(USER_LIB_OBJS) $(USER_DIR)/lib/user.ld
-	$(CC) -T $(USER_DIR)/lib/user.ld -ffreestanding -nostdlib -Wl,--build-id=none -Wl,-z,max-page-size=4096 -s \
-		$(USER_LIB_OBJS) $< -lgcc -o $@
+	$(CC) $(USER_LDFLAGS) $(SECTION_LDFLAGS) $(USER_LIB_OBJS) $< $(LIBS) -o $@
 
 $(FS_IMG): tools/simplefs.py $(USER_ELFS) $(ROOT_FILES)
 	python3 tools/simplefs.py create --sectors $(FS_PARTITION_SECTORS) $@ $(USER_ELFS) $(ROOT_FILES)
@@ -288,7 +298,7 @@ $(SHELL_OBJ): $(KERNEL_DIR)/shell.c $(KERNEL_DEFINES_STAMP)
 	$(CC) $(CFLAGS) $< -o $@
 
 $(KERNEL_ELF): $(KERNEL_OBJECTS) linker.ld
-	$(CC) $(LDFLAGS) $(KERNEL_OBJECTS) $(LIBS) -o $@
+	$(CC) $(LDFLAGS) $(SECTION_LDFLAGS) $(KERNEL_OBJECTS) $(LIBS) -o $@
 
 $(KERNEL_BIN): $(KERNEL_ELF)
 	$(OBJCOPY) -O binary $< $@
@@ -322,7 +332,7 @@ run-serial: guest-disk
 
 test: test-boot test-shell
 
-test-deep: test-foundations test-marker-surface test-syscall test-exception test-exception-div0 test-exception-gpf test-exception-pagefault test-scheduler test-paging test-memory test-usermode test-timer test-timer-preemption test-allocator test-address-space test-syscall-negative test-syscall-file test-elf-loader test-process-syscall test-process-lifecycle test-exec-args test-process-fd test-e820-frame test-ramdisk test-vfs test-scheduler-safety test-vm test-ipc test-shell-io test-userland test-simplefs test-guest-disk
+test-deep: test-foundations test-link test-marker-surface test-syscall test-exception test-exception-div0 test-exception-gpf test-exception-pagefault test-scheduler test-paging test-memory test-usermode test-timer test-timer-preemption test-allocator test-address-space test-syscall-negative test-syscall-file test-elf-loader test-process-syscall test-process-lifecycle test-exec-args test-process-fd test-e820-frame test-ramdisk test-vfs test-scheduler-safety test-vm test-ipc test-shell-io test-userland test-simplefs test-guest-disk
 
 .PHONY: inventory test-foundations
 inventory: all
@@ -331,6 +341,17 @@ inventory: all
 test-foundations: inventory
 	@python3 -B scripts/foundations_test.py
 	@python3 -B tools/rank_designs.py
+
+# Relink the same objects without collection to isolate its footprint effect.
+test-link: all
+	@set -e; control="$(BUILD_DIR)/link-control"; mkdir -p "$$control"; \
+	$(CC) $(LDFLAGS) $(KERNEL_OBJECTS) $(LIBS) -o "$$control/kernel.elf"; \
+	$(OBJCOPY) -O binary "$$control/kernel.elf" "$$control/kernel.bin"; \
+	for name in $(USER_PROGRAMS); do \
+		$(CC) $(USER_LDFLAGS) $(USER_LIB_OBJS) "$(USER_BUILD)/$$name.o" $(LIBS) \
+			-o "$$control/$$name"; \
+	done
+	@python3 -B scripts/link_test.py $(BUILD_DIR) $(USER_PROGRAMS)
 
 test-boot: $(OS_IMG)
 	@bash scripts/boot_test.sh
@@ -489,4 +510,4 @@ clean: guard-paths
 
 FORCE:
 
-.PHONY: all guard-paths guest-disk upgrade-disk reset-disk run run-serial test test-deep test-boot test-shell test-marker-surface test-syscall test-exception test-exception-div0 test-exception-gpf test-exception-pagefault test-scheduler test-paging test-memory test-usermode test-timer test-timer-preemption test-allocator test-address-space test-syscall-negative test-syscall-file test-elf-loader test-process-syscall test-process-lifecycle test-exec-args test-process-fd test-e820-frame test-e820 test-ramdisk test-vfs test-scheduler-safety test-vm test-ipc test-red-team test-blue-team test-static-analysis test-qemu-preflight test-red-team-tooling test-meta-loop test-shell-io test-userland test-simplefs test-guest-disk clean FORCE
+.PHONY: all guard-paths guest-disk upgrade-disk reset-disk run run-serial test test-deep test-link test-boot test-shell test-marker-surface test-syscall test-exception test-exception-div0 test-exception-gpf test-exception-pagefault test-scheduler test-paging test-memory test-usermode test-timer test-timer-preemption test-allocator test-address-space test-syscall-negative test-syscall-file test-elf-loader test-process-syscall test-process-lifecycle test-exec-args test-process-fd test-e820-frame test-e820 test-ramdisk test-vfs test-scheduler-safety test-vm test-ipc test-red-team test-blue-team test-static-analysis test-qemu-preflight test-red-team-tooling test-meta-loop test-shell-io test-userland test-simplefs test-guest-disk clean FORCE
