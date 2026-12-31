@@ -24,6 +24,9 @@ struct block_device {
     int (*read_sectors)(struct block_device *dev, uint32_t lba, uint32_t count, void *buffer);
     int (*write_sectors)(struct block_device *dev, uint32_t lba, uint32_t count, const void *buffer);
 
+    // Order writes on persistent media. A RAM disk may omit this.
+    int (*flush)(struct block_device *dev);
+
     // Private data
     void *private_data;
 };

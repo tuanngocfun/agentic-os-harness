@@ -226,6 +226,16 @@ static int ata_identify(struct ata_drive *drive, uint32_t *sectors) {
     return *sectors != 0;
 }
 
+static int ata_flush(struct block_device *dev) {
+    const struct ata_drive *drive = dev->private_data;
+
+    if (ata_select(drive, 0) != BLKDEV_SUCCESS) {
+        return BLKDEV_EIO;
+    }
+    io_out8(drive->io_base + ATA_REG_COMMAND, ATA_CMD_FLUSH);
+    return ata_finish(drive);
+}
+
 int ata_init(void) {
     static const uint16_t bases[2] = {0x1F0, 0x170};
     static const uint16_t controls[2] = {0x3F6, 0x376};
@@ -257,6 +267,7 @@ int ata_init(void) {
         dev->write_sector = ata_write_sector;
         dev->read_sectors = ata_read_sectors;
         dev->write_sectors = ata_write_sectors;
+        dev->flush = ata_flush;
         dev->private_data = drive;
         found++;
     }
@@ -274,17 +285,7 @@ int ata_flush_all(void) {
     int status = BLKDEV_SUCCESS;
 
     for (int i = 0; i < ATA_MAX_DRIVES; i++) {
-        const struct ata_drive *drive = &ata_drives[i];
-
-        if (!drive->present) {
-            continue;
-        }
-        if (ata_select(drive, 0) != BLKDEV_SUCCESS) {
-            status = BLKDEV_EIO;
-            continue;
-        }
-        io_out8(drive->io_base + ATA_REG_COMMAND, ATA_CMD_FLUSH);
-        if (ata_finish(drive) != BLKDEV_SUCCESS) {
+        if (ata_drives[i].present && ata_flush(&ata_devices[i]) != BLKDEV_SUCCESS) {
             status = BLKDEV_EIO;
         }
     }

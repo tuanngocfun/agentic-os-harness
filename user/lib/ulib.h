@@ -33,6 +33,9 @@ int exec(const char *path, char *const argv[]);
 int waitpid(int pid, uint32_t *status, uint32_t options);
 int getpid(void);
 int getuid(void);
+int getgid(void);
+/* UID 0 may set a primary group (1..63) or select no group (0). */
+int setgid(uint32_t gid);
 /* Only uid 0 can change identity. Dropping privileges is irreversible. */
 int setuid(uint32_t uid);
 int kill(int pid, int signal);

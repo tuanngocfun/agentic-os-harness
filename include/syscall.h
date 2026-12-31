@@ -58,7 +58,9 @@ struct process *process_spawn_kernel(const char *path);
 #define SYS_GETUID  40
 #define SYS_SETUID  41
 #define SYS_CHMOD   42
-#define SYS_MAX     42
+#define SYS_GETGID  43
+#define SYS_SETGID  44
+#define SYS_MAX     44
 
 /* A poll result counts array entries with nonzero revents. */
 #define POLL_MAX_FDS 16u

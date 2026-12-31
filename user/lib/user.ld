@@ -16,7 +16,9 @@ SECTIONS
 
     . = ALIGN(0x1000) + (. & 0xFFF);
     .data : { *(.data .data.*) } :data
-    .bss : { *(COMMON) *(.bss .bss.*) } :data
+    /* The loader rejects empty PT_LOAD segments. Section collection may
+       discard every writable global, so retain one byte of zero-fill. */
+    .bss : { *(COMMON) *(.bss .bss.*) . = MAX(., 1); } :data
 
     /DISCARD/ : { *(.eh_frame*) *(.note*) *(.comment*) }
 }

@@ -94,6 +94,7 @@ struct process {
     // Identity and terminal control
     char name[PROCESS_NAME_MAX];
     uint32_t uid;               // Inherited across fork and preserved across exec
+    uint32_t gid;               // Primary file group, 0 for none
     uint32_t pgid;              // Process group, inherited across fork
     uint32_t is_protected;      // Kernel task or init: ring 3 cannot signal it
     uint32_t controls_terminal; // Survives Ctrl-C (the interactive shell)

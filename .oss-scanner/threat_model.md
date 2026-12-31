@@ -32,10 +32,10 @@ programs and the kernel, and that is what we would like examined.
 
 ## Out of scope
 
-- User authentication, groups and terminal isolation. The initial shell has
-  UID 0. Numeric UIDs and file modes are teaching features. File permissions
-  are checked when opening a file, and inherited descriptors retain their
-  rights when a process drops its UID.
+- User authentication, supplementary groups and terminal isolation. The
+  initial shell has UID 0. Numeric UIDs, one optional primary GID and file
+  modes are teaching features. Open, exec and copy check the caller's
+  credentials. Inherited descriptors retain their rights after an ID change.
 - Code built only with an `ENABLE_*_SELFTEST` define, and test scripts.
 - Physical attacks, malicious hardware, side channels, SMP, bugs in QEMU.
 - Losing recent writes on sudden power loss. There is no journal.

@@ -1,0 +1,12 @@
+# Keep repository history for the offline regression tests.
+build/
+**/*.img
+**/*.log
+**/*.tmp
+**/__pycache__/
+**/.env
+**/.env.*
+**/*.key
+**/*.pem
+.git/config
+.git/credentials

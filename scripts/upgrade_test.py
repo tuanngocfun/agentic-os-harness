@@ -15,7 +15,7 @@ LBA = 2
 SPLIT = LBA * fs.SECTOR
 SECTORS = fs.DATA_START + 6
 GUEST = [(b"sh", b"old", 1), (b"readme.txt", b"edited", 3),
-         (b"\xff.dat", bytes(range(256)) * 3, 0x80000001), (b"empty", b"", 7)]
+         (b"\xff.dat", bytes(range(256)) * 3, 0xfe000001), (b"empty", b"", 7)]
 BUILD = [(b"sh", b"s" * 513, 5), (b"kill", b"new", 0),
          (b"readme.txt", b"default", 0), (b"extra", b"unused", 0)]
 

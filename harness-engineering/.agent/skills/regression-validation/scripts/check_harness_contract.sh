@@ -74,6 +74,12 @@ require_file "../boot/stage2.asm"
 require_file "../scripts/userland_test.sh"
 require_file "../scripts/userland_driver.py"
 require_file "../tools/simplefs.py"
+require_file "../tools/build_inventory.py"
+require_file "../tools/rank_designs.py"
+require_file "../scripts/link_test.py"
+require_file "../scripts/foundations_test.py"
+require_file "design_votes.json"
+require_grep 'test-deep:.*test-foundations.*test-link' "$REPO_ROOT/Makefile"
 require_file "../user/usertests.c"
 require_file "../user/leaks.c"
 require_file "../scripts/guest_disk.sh"
@@ -115,7 +121,8 @@ require_grep 'userland_last_verified:[[:space:]]*"2026-12-31"' "harness_profile.
 require_grep 'test-deep:.*test-ipc' "$REPO_ROOT/Makefile"
 require_grep 'scripts/pipe_host[.]c' "$REPO_ROOT/scripts/ipc_test.sh"
 require_grep 'scripts/upgrade_test[.]py' "$REPO_ROOT/Makefile"
-for claim in io_readiness numeric_users file_permissions safe_copy shutdown shell_recovery disk_upgrade; do
+for claim in io_readiness numeric_users file_permissions safe_copy shutdown shell_recovery disk_upgrade \
+    primary_group ordered_overwrite exit_reclamation build_inventory section_collection; do
   require_grep "^  $claim:.*test" "harness_profile.yaml"
 done
 require_grep 'scope_limits:' "harness_profile.yaml"

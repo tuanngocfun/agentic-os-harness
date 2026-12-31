@@ -51,6 +51,9 @@ text="$(python3 tools/simplefs.py cat "$OS_IMG" guest.txt \
 [ "$text" = "from the guest" ] || fail "unexpected guest file: $text"
 echo "[PASS] host reads the file the guest wrote"
 
+cp "$SOURCE_IMG" "$OS_IMG" || fail "cannot copy the image"
+run_scenario repeated-commands
+
 entry_field() {  # file number, byte offset in its directory entry
   od -An -tu4 -N 4 -j "$((FS_PARTITION_LBA * 512 + 512 + $1 * 64 + $2))" \
     "$SOURCE_IMG" | tr -d ' '
@@ -78,16 +81,60 @@ DRIVE="blkdebug:$work/write-error.conf:$OS_IMG" run_scenario write-error
 python3 tools/simplefs.py check "$OS_IMG" --lba "$FS_PARTITION_LBA" ||
   fail "filesystem is inconsistent after failed writes"
 
+# The first write is the mount-time allocation hint. Arm only after this
+# write and the fixture copy's data flush, then fail the overwrite barrier.
+cp "$SOURCE_IMG" "$OS_IMG" || fail "cannot copy the image"
+cat > "$work/overwrite-error.conf" <<CONF
+[set-state]
+event = "write_aio"
+state = "1"
+new_state = "2"
+[set-state]
+event = "flush_to_disk"
+state = "2"
+new_state = "3"
+[inject-error]
+event = "flush_to_disk"
+iotype = "flush"
+state = "3"
+errno = "5"
+once = "on"
+CONF
+DRIVE="blkdebug:$work/overwrite-error.conf:$OS_IMG" run_scenario overwrite-error
+python3 tools/simplefs.py check "$OS_IMG" --lba "$FS_PARTITION_LBA" ||
+  fail "filesystem is inconsistent after failed overwrite"
+python3 tools/simplefs.py cat "$OS_IMG" ut.patch --lba "$FS_PARTITION_LBA" |
+  cmp - <(sed '1s/^Welcome/WXlcome/' user/root/readme.txt) ||
+  fail "host did not recover the retried overwrite"
+
+# echo writes its argument and newline separately. Pass both data barriers
+# and arm the fault for the following explicit sync or shutdown.
+cat > "$work/after-echo.conf" <<CONF
+[set-state]
+event = "write_aio"
+state = "1"
+new_state = "2"
+[set-state]
+event = "flush_to_disk"
+state = "2"
+new_state = "3"
+[set-state]
+event = "flush_to_disk"
+state = "3"
+new_state = "4"
+CONF
+
 # Make the first file after the programs and the last directory sector unreadable
 # once the guest has run sync.
 cp "$SOURCE_IMG" "$OS_IMG" || fail "cannot copy the image"
 readme="$(python3 tools/simplefs.py list "$SOURCE_IMG" \
   --lba "$FS_PARTITION_LBA" | grep -n 'readme.txt' | cut -d: -f1)"
-cat > "$work/read-error.conf" <<CONF
+cp "$work/after-echo.conf" "$work/read-error.conf" || fail "cannot prepare read error"
+cat >> "$work/read-error.conf" <<CONF
 [set-state]
-event = "flush_to_os"
-state = "1"
-new_state = "2"
+event = "flush_to_disk"
+state = "4"
+new_state = "5"
 CONF
 for sector in "$((FS_PARTITION_LBA + 4))" \
   "$((FS_PARTITION_LBA + $(entry_field "$((readme - 1))" 36)))"; do
@@ -96,18 +143,20 @@ for sector in "$((FS_PARTITION_LBA + 4))" \
 event = "read_aio"
 iotype = "read"
 errno = "5"
-state = "2"
+state = "5"
 sector = "$sector"
 once = "off"
 CONF
 done
 DRIVE="blkdebug:$work/read-error.conf:$OS_IMG" run_scenario read-error
 
-# The first cache flush after a write fails. Retrying must actually shut down.
-cat > "$work/flush-error.conf" <<CONF
+# The shutdown flush fails. Retrying must actually shut down.
+cp "$work/after-echo.conf" "$work/flush-error.conf" || fail "cannot prepare flush error"
+cat >> "$work/flush-error.conf" <<CONF
 [inject-error]
 event = "flush_to_disk"
 iotype = "flush"
+state = "4"
 errno = "5"
 once = "on"
 CONF

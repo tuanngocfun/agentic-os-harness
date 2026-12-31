@@ -10,7 +10,7 @@ int main(int argc, char **argv) {
         return 1;
     }
     if (details) {
-        printf("  UID  MODE    BYTES  NAME\n");
+        printf("  UID:GID  MODE    BYTES  NAME\n");
     }
     for (uint32_t i = 0; (error = readdir(i, &entry)) == 0; i++) {
         if (!entry.name[0]) {
@@ -30,7 +30,13 @@ int main(int argc, char **argv) {
             return 1;
         }
         uint32_t mode = FILE_MODE(info.flags);
-        printf("%5u   %u%u%u  %7u  %s\n", FILE_UID(info.flags),
+        uint32_t gid = FILE_GID(info.flags);
+        if (gid) {
+            printf("%5u:%-2u", FILE_UID(info.flags), gid);
+        } else {
+            printf("%5u   ", FILE_UID(info.flags));
+        }
+        printf("   %u%u%u  %7u  %s\n",
                (mode >> 6) & 7, (mode >> 3) & 7, mode & 7, info.size, entry.name);
     }
     if ((uint32_t)error != SYSCALL_ENOENT) {

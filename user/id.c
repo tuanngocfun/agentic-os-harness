@@ -11,6 +11,15 @@ int main(int argc, char **argv) {
         report("id", "getuid", uid);
         return 1;
     }
-    printf("uid=%d\n", uid);
+    int gid = getgid();
+    if (gid < 0) {
+        report("id", "getgid", gid);
+        return 1;
+    }
+    if (gid) {
+        printf("uid=%d gid=%d\n", uid, gid);
+    } else {
+        printf("uid=%d\n", uid);
+    }
     return 0;
 }

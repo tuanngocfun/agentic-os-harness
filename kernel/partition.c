@@ -71,6 +71,12 @@ static int partition_write_sectors(struct block_device *dev, uint32_t lba,
                                      buffer);
 }
 
+static int partition_flush(struct block_device *dev) {
+    const struct partition *part = dev->private_data;
+
+    return part->disk->flush(part->disk);
+}
+
 struct block_device *partition_open_simplefs(struct block_device *disk) {
     uint8_t mbr[SECTOR_SIZE];
 
@@ -101,6 +107,7 @@ struct block_device *partition_open_simplefs(struct block_device *disk) {
         root_device.write_sector = partition_write_sector;
         root_device.read_sectors = partition_read_sectors;
         root_device.write_sectors = partition_write_sectors;
+        root_device.flush = disk->flush ? partition_flush : NULL;
         root_device.private_data = &root_partition;
         return &root_device;
     }

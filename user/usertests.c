@@ -44,6 +44,34 @@ static void test_files(void) {
     check("open missing", is_error(open("/ut.tmp", O_RDONLY), SYSCALL_ENOENT));
 }
 
+/* A private blkdebug image fails the first flush after creating /ut.patch. */
+static int test_overwrite_error(void) {
+    static char original[512];
+    static char data[512];
+    int fd = open("/ut.patch", O_RDWR);
+    int size = read(fd, original, sizeof(original));
+
+    check("read original", fd >= 0 && size > 1 && size < (int)sizeof(original) &&
+          original[1] != 'X');
+    check("failed overwrite keeps offset",
+          lseek(fd, 1, SYS_SEEK_SET) == 1 &&
+          is_error(write(fd, "X", 1), SYSCALL_EIO) &&
+          lseek(fd, 0, SYS_SEEK_CUR) == 1);
+    check("failed overwrite keeps contents",
+          size > 1 && lseek(fd, 0, SYS_SEEK_SET) == 0 &&
+          read(fd, data, sizeof(data)) == size &&
+          memcmp(data, original, (size_t)size) == 0);
+
+    original[1] = 'X';
+    check("overwrite retry succeeds",
+          size > 1 && lseek(fd, 1, SYS_SEEK_SET) == 1 &&
+          write(fd, "X", 1) == 1 && lseek(fd, 0, SYS_SEEK_SET) == 0 &&
+          read(fd, data, sizeof(data)) == size &&
+          memcmp(data, original, (size_t)size) == 0);
+    (void)close(fd);
+    return failures;
+}
+
 /* Interleaved appends force one file to move while the other stays put. */
 static void test_growth(void) {
     static unsigned char block[700];
@@ -274,6 +302,9 @@ static void test_credentials(void) {
 
     check("uid range", getuid() == 0 &&
           is_error(setuid(FILE_UID_MAX + 1), SYSCALL_EINVAL) && getuid() == 0);
+    check("group range", getgid() == 0 &&
+          is_error(setgid(FILE_GID_MAX + 1), SYSCALL_EINVAL) &&
+          is_error(setgid(UINT32_MAX), SYSCALL_EINVAL) && getgid() == 0);
     check("chmod validates mode", is_error(chmod("/ut.perm", 01000),
                                            SYSCALL_EINVAL));
     check("root private file", fd >= 0 && write(fd, "old", 3) == 3 &&
@@ -281,7 +312,11 @@ static void test_credentials(void) {
           FILE_UID(info.flags) == 0 && FILE_MODE(info.flags) == 0600);
     int child = fork();
     if (child == 0) {
-        if (setuid(51) || getuid() != 51 || setuid(51) ||
+        if (setgid(FILE_GID_MAX) || getgid() != (int)FILE_GID_MAX ||
+            setuid(51) || getuid() != 51 || setuid(51) ||
+            !is_error(setgid(1), SYSCALL_EPERM) ||
+            !is_error(setgid(0), SYSCALL_EPERM) ||
+            getgid() != (int)FILE_GID_MAX ||
             !is_error(setuid(52), SYSCALL_EPERM) ||
             !is_error(setuid(0), SYSCALL_EPERM)) {
             exit(1);
@@ -308,7 +343,7 @@ static void test_credentials(void) {
           child > 0 && waitpid(child, &status, 0) == child && status == 0);
     (void)close(fd);
     check("denied truncation preserves data, inherited fd still writes",
-          getuid() == 0 && holds_text("/ut.perm", "old!"));
+          getuid() == 0 && getgid() == 0 && holds_text("/ut.perm", "old!"));
     check("remove private file", unlink("/ut.perm") == 0);
 }
 
@@ -687,6 +722,32 @@ static void test_fork_limit(void) {
     check("memory returned after forks", free_frames() == before);
 }
 
+/* More cycles than process slots, pipe slots, or open file handles.
+ * Leave the heap and descriptors live so exit and reap must recover them. */
+static void test_exit_reclamation(void) {
+    const uint32_t before = free_frames();
+    int ok = before != 0;
+
+    for (int cycle = 0; ok && cycle < 64; cycle++) {
+        uint32_t status = 1;
+        int pid = fork();
+        if (pid == 0) {
+            int fds[2];
+            volatile unsigned char *pages = alloc(16 * 4096);
+            if (!pages || pipe(fds) || open("/readme.txt", O_RDONLY) < 0) {
+                exit(1);
+            }
+            for (int i = 0; i < 16; i++) {
+                pages[i * 4096] = (unsigned char)(cycle + 1);
+            }
+            exit(0);
+        }
+        ok = pid > 0 && waitpid(pid, &status, 0) == pid && !status &&
+             free_frames() == before;
+    }
+    check("64 exits release heap frames and descriptors", ok);
+}
+
 static void test_memory(void) {
     volatile unsigned char stack[40000];
     uint32_t before;
@@ -819,6 +880,9 @@ static void test_long_line(void) {
 }
 
 int main(int argc, char **argv) {
+    if (argc == 2 && strcmp(argv[1], "overwrite-error") == 0) {
+        return test_overwrite_error();
+    }
     if (argc == 2 && strcmp(argv[1], "poll-console") == 0) {
         return test_poll_console();
     }
@@ -842,6 +906,7 @@ int main(int argc, char **argv) {
     test_processes();
     test_fork_limit();
     test_memory();
+    test_exit_reclamation();
     test_bad_pointers();
     test_exec();
     test_long_line();

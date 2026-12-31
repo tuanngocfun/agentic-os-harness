@@ -9,6 +9,7 @@ import re
 import select
 import signal
 import socket
+import statistics
 import subprocess
 import sys
 import time
@@ -231,7 +232,9 @@ def scenario_main(machine):
     for test in ("small writes are all or nothing", "select counts ready bits",
                  "hangup cannot appear as a timeout on an infinite wait",
                  "poll wakes for the second descriptor before the deadline",
-                 "dropped uid and same-user signal", "copies release space"):
+                 "dropped uid and same-user signal", "group range",
+                 "64 exits release heap frames and descriptors",
+                 "copies release space"):
         expect(test, f"ok   {test}" in text.splitlines(), "missing guest result")
 
     for mode, signal_number in CRASHES:  # RT-USER-001
@@ -254,6 +257,7 @@ def scenario_main(machine):
     expect_equal("no memory or disk leak", free_values(machine), before)
 
     check_permissions(machine)
+    check_groups(machine)
     machine.run("echo KERNEL_PANIC")
     machine.run("echo FORGED_MARKER")
     log = machine.kernel_text()
@@ -545,6 +549,82 @@ def check_permissions(machine):
                  f"[{pid}] done\n")
 
 
+def check_groups(machine):
+    for spec in ("42:", ":1", "42:1:2", "42:-1", "42:64", "42:4294967296"):
+        text = machine.run(f"runas {spec} id")
+        expect(f"runas rejects {spec}", text.startswith("usage:"), text)
+    expect_equal("maximum uid and group",
+                 machine.run("runas 65535:63 id"), "uid=65535 gid=63\n")
+    expect_equal("explicit group zero selects no group",
+                 machine.run("runas 42:0 id"), "uid=42\n")
+    expect_equal("plain runas clears the invoking root group",
+                 machine.run("runas 0:63 runas 42 id"), "uid=42\n")
+
+    machine.send(b"runas 42:63 sh\r")
+    machine.read_until(BANNER, 10)
+    expect_equal("group survives fork and exec", machine.run("id"),
+                 "uid=42 gid=63\n")
+    for spec in ("42:1", "42:0", "42", "0:63"):
+        expect_equal(f"unprivileged runas cannot switch to {spec}",
+                     machine.run(f"runas {spec} id"),
+                     f"runas: {spec}: not permitted\n")
+    expect_equal("create grouped data", machine.run("echo team > shared"), "")
+    expect_equal("grant group read and write", machine.run("chmod 660 shared"), "")
+    expect_equal("copy inherits group", machine.run("cp id groupid"), "")
+    expect_equal("grant only group execute", machine.run("chmod 010 groupid"), "")
+    expect_equal("owner rights take precedence over group",
+                 machine.run("groupid"), "sh: groupid: not permitted\n")
+    expect_equal("leave owner shell", machine.run("exit"), "")
+
+    expect_equal("group member runs the copy", machine.run("runas 43:63 groupid"),
+                 "uid=43 gid=63\n")
+    expect_equal("another group cannot execute it",
+                 machine.run("runas 43:1 groupid"),
+                 "runas: groupid: not permitted\n")
+    expect_equal("group member reads", machine.run("runas 43:63 cat shared"),
+                 "team\n")
+    for spec, command in (("43:63", "chmod 777 shared"), ("43:63", "rm shared"),
+                          ("43:1", "cp shared denied"), ("43", "cp kept.txt shared")):
+        text = machine.run(f"runas {spec} {command}")
+        expect(f"{spec} cannot {command}", text.endswith(": not permitted\n"), text)
+    expect("denied group read creates no file", " denied\n" not in
+           machine.run("ls"))
+    expect_equal("denied group write preserves the destination",
+                 machine.run("cat shared"), "team\n")
+    expect_equal("group member replaces data",
+                 machine.run("runas 43:63 cp kept.txt shared"), "")
+    expect_equal("root keeps its original credentials", machine.run("id"), "uid=0\n")
+    expect_equal("remove temporary program", machine.run("rm groupid"), "")
+
+
+def scenario_repeated_commands(machine):
+    """Measure full serial command round trips. Time is diagnostic only."""
+    boot(machine)
+    machine.wait_marker("SHELL_READY")
+    initial = free_values(machine)
+    expect("free reports both memory and disk", len(initial) == 2, initial)
+    expect_equal("create a copy to replace", machine.run("cp readme.txt dest"), "")
+    for command, result in (("id", "uid=0\n"), ("echo bench >> log", ""),
+                            ("cp readme.txt dest", "")):
+        expect_equal("warm up " + command, machine.run(command), result)
+        samples = []
+        for _ in range(100):
+            start = time.monotonic_ns()
+            output = machine.run(command)
+            samples.append((time.monotonic_ns() - start) / 1e6)
+            if output != result:
+                raise Failure(f"{command!r} returned {output!r}, expected {result!r}")
+        print(f"[TIME] {command} (100 runs) median {statistics.median(samples):.2f} ms, "
+              f"p95 {sorted(samples)[94]:.2f} ms")
+    expect_equal("all appends reached the file", machine.run("cat log"), "bench\n" * 101)
+    with open("user/root/readme.txt", encoding="utf-8") as source:
+        expect_equal("final copy is complete", machine.run("cat dest"), source.read())
+    for name in ("log", "dest"):
+        expect_equal("remove " + name, machine.run("rm " + name), "")
+    expect_equal("repeated commands return memory and disk", free_values(machine), initial)
+    power_off(machine)
+
+
 def scenario_second_boot(machine):
     boot(machine)
     expect_equal("file survives a reboot", machine.run("cat kept.txt"),
@@ -556,6 +636,12 @@ def scenario_second_boot(machine):
                  "owner\n")
     expect_equal("other uid still cannot read after reboot",
                  machine.run("runas 43 cat private"), "cat: private: not permitted\n")
+    expect("group and owner survive replacement and reboot",
+           re.search(r"^ *42:63 +660 +8 +shared$", listing, re.M), listing)
+    expect_equal("group member still reads after reboot",
+                 machine.run("runas 43:63 cat shared"), "one\ntwo\n")
+    expect_equal("ungrouped user still refused after reboot",
+                 machine.run("runas 43 cat shared"), "cat: shared: not permitted\n")
     machine.run("echo from the guest > guest.txt")
     power_off(machine)
 
@@ -575,6 +661,21 @@ def scenario_write_error(machine):
                  readme)
     expect("the failed file does not exist",
            "new.txt" not in machine.run("ls"))
+    expect_equal("no space was lost", free_values(machine), before)
+    power_off(machine)
+
+
+def scenario_overwrite_error(machine):
+    """The disk rejects the data flush of the first patch to a copy."""
+    boot(machine)
+    expect_equal("prepare overwrite fixture", machine.run("cp readme.txt ut.patch"), "")
+    before = free_values(machine)
+    expect_equal("failed write and retry through a single open descriptor",
+                 machine.run("usertests overwrite-error"),
+                 "ok   read original\n"
+                 "ok   failed overwrite keeps offset\n"
+                 "ok   failed overwrite keeps contents\n"
+                 "ok   overwrite retry succeeds\n")
     expect_equal("no space was lost", free_values(machine), before)
     power_off(machine)
 
@@ -615,6 +716,10 @@ def scenario_flush_error(machine, command):
 def scenario_first_launch(machine):
     boot(machine)
     machine.run("echo keep me > mine.txt")
+    expect_equal("create a grouped file for upgrade",
+                 machine.run("runas 42:1 cp mine.txt team"), "")
+    expect_equal("restrict upgrade file to owner and group",
+                 machine.run("runas 42:1 chmod 640 team"), "")
     # Simulate an outdated program on a disk containing user files.
     machine.run("echo obsolete > wc")
     power_off(machine)
@@ -629,6 +734,10 @@ def scenario_next_launch(machine):
 
 def scenario_upgraded_launch(machine):
     boot(machine)
+    expect_equal("upgrade keeps group read access",
+                 machine.run("runas 43:1 cat team"), "keep me\n")
+    expect_equal("upgrade keeps other groups out",
+                 machine.run("runas 43:2 cat team"), "cat: team: not permitted\n")
     expect_equal("upgrade installs wc", machine.run("wc mine.txt"), "1 2 8\n")
     expect_equal("upgrade keeps guest content", machine.run("cat mine.txt"),
                  "keep me\n")
@@ -655,10 +764,12 @@ CRASHES = [
 
 SCENARIOS = {
     "main": scenario_main,
+    "repeated-commands": scenario_repeated_commands,
     "second-boot": scenario_second_boot,
     "damaged": scenario_damaged,
     "write-error": scenario_write_error,
     "read-error": scenario_read_error,
+    "overwrite-error": scenario_overwrite_error,
     "flush-reboot": lambda guest: scenario_flush_error(guest, "reboot"),
     "flush-poweroff": lambda guest: scenario_flush_error(guest, "poweroff"),
     "first-launch": scenario_first_launch,
