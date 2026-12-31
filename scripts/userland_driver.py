@@ -210,9 +210,13 @@ def scenario_main(machine):
     check_shell_input(machine)
     check_failed_launches(machine)
     check_failed_copy(machine)
-    # Compare a multi-sector file read against the synchronous pipe path.
-    expect_equal("wc read-ahead across sectors", machine.run("wc usertests"),
-                 machine.run("cat usertests | wc"))
+    # Count a multi-sector ELF independently, using wc's three separators.
+    with open("build/user/usertests", "rb") as program:
+        data = program.read()
+    words = len(re.findall(rb"[^ \t\n]+", data))
+    expected = f"{data.count(bytes([10]))} {words} {len(data)}\n"
+    expect_equal("wc read-ahead across sectors", machine.run("wc usertests"), expected)
+    expect_equal("wc on synchronous pipe", machine.run("cat usertests | wc"), expected)
     expect("wc refuses files it would ignore",
            "usage" in machine.run("wc kept.txt readme.txt"))
 

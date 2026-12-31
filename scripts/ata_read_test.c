@@ -111,6 +111,17 @@ int main(void) {
     ata_poll_read();
     assert(words == ATA_WORDS && first.status == BLKDEV_EIO);
 
+    /* An error that still requests a transfer must not be followed by
+     * another command on either drive sharing this channel. */
+    assert(ata_start_read(&dev, 4, &first) == BLKDEV_SUCCESS);
+    bus = ATA_STATUS_ERR | ATA_STATUS_DRQ;
+    ata_poll_read();
+    assert(first.status == BLKDEV_EIO && !words && !pending.drive);
+    assert(drive->offline && ata_drives[1].offline && !ata_drives[2].offline);
+    assert(ata_flush(&dev) == BLKDEV_EIO);
+
+    /* Reset the port model for a separate timeout with a wrapping clock. */
+    drive->offline = ata_drives[1].offline = bus = command_active = 0;
     now = UINT32_MAX - 200;
     assert(ata_start_read(&dev, 5, &second) == BLKDEV_SUCCESS);
     bus = ATA_STATUS_BSY;

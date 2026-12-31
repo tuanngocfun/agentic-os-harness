@@ -490,7 +490,7 @@ static void test_async_read(void) {
           aio_read_start(fd, UINT32_MAX, 1) == 0 && collect_read(NULL, 0) == 0 &&
           aio_read_start(fd, 0, 512) == 0 && aio_read_cancel() == 0 &&
           is_error(aio_read_cancel(), SYSCALL_EINVAL));
-    check("async timer completion", aio_read_start(fd, 512, 1) == 0 &&
+    check("async result after sleep", aio_read_start(fd, 512, 1) == 0 &&
           sleep_ms(30) == 0 && collect_read(out, 1) == 1 && out[0] == 'B');
     check("async submission before fork", aio_read_start(fd, 513, 1) == 0);
     int child = fork();

@@ -125,7 +125,7 @@ static void ata_complete(int status) {
     pending.drive = NULL;
 }
 
-static void ata_timeout(void) {
+static void ata_disable_channel(void) {
     /* A late sector could be mistaken for the next command. Leave both
      * devices on this channel offline until the next hardware reset. */
     for (int i = 0; i < ATA_MAX_DRIVES; i++) {
@@ -145,7 +145,12 @@ void ata_poll_read(void) {
     uint8_t status = io_in8(drive->io_base + ATA_REG_STATUS);
     if (!(status & ATA_STATUS_BSY)) {
         if (status & (ATA_STATUS_ERR | ATA_STATUS_DF)) {
-            ata_complete(BLKDEV_EIO);
+            /* With DRQ still asserted, the channel is not safe to reuse. */
+            if (status & ATA_STATUS_DRQ) {
+                ata_disable_channel();
+            } else {
+                ata_complete(BLKDEV_EIO);
+            }
             return;
         }
         if (!pending.transferred && (status & ATA_STATUS_DRQ)) {
@@ -161,7 +166,7 @@ void ata_poll_read(void) {
         }
     }
     if (timer_get_ticks() - pending.started >= 500u) {
-        ata_timeout();
+        ata_disable_channel();
     }
 }
 
@@ -171,7 +176,7 @@ static int ata_select(const struct ata_drive *drive, uint8_t head_bits) {
         ata_poll_read();
     }
     if (pending.drive) {
-        ata_timeout();
+        ata_disable_channel();
     }
     if (drive->offline) {
         return BLKDEV_EIO;
