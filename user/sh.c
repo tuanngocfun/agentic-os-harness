@@ -304,7 +304,7 @@ static void run_pipeline(const struct pipeline *pipeline) {
     if (started < pipeline->count) {
         /* Half a pipeline is useless and might never end by itself. */
         for (int i = 0; i < started; i++) {
-            (void)kill(pids[i], SIGINT);
+            (void)kill(pids[i], SIGKILL);
         }
     } else if (pipeline->background) {
         printf("[%d]\n", pids[started - 1]);
@@ -312,7 +312,8 @@ static void run_pipeline(const struct pipeline *pipeline) {
     }
     for (int i = 0; i < started; i++) {
         uint32_t status = 0;
-        if (waitpid(pids[i], &status, 0) == pids[i]) {
+        if (waitpid(pids[i], &status, 0) == pids[i] &&
+            started == pipeline->count) {
             describe_end(pipeline->stages[i].argv[0], status);
         }
     }

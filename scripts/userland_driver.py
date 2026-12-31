@@ -237,6 +237,12 @@ def scenario_main(machine):
     text = machine.read_until(PROMPT, 10)
     expect("foreground program handles Ctrl-C", "ok   caught Ctrl-C\n" in text, text)
 
+    machine.send(b"usertests signal-console\r")
+    machine.read_until(b"waiting for interrupt\r\n", 10)
+    machine.press("ctrl-c")
+    text = machine.read_until(PROMPT, 10)
+    expect("PS/2 Ctrl-C reaches the handler", "ok   caught Ctrl-C\n" in text, text)
+
     text = machine.run("usertests", 90)
     expect("usertests", "usertests: all passed" in text and "FAIL" not in text,
            "\n".join(line for line in text.splitlines()
@@ -249,6 +255,7 @@ def scenario_main(machine):
                  "poll wakes for the second descriptor before the deadline",
                  "dropped uid and same-user signal", "group range",
                  "masked signals coalesce",
+                 "interrupted wait poll and sleep preserve child status",
                  "masked child stays blocked and caught signal interrupts read",
                  "exec resets caught signals and retains mask pending and ignore",
                  "handler return restores masks and delivers deferred signal once",
@@ -315,6 +322,17 @@ def check_shell_restart(machine):
     machine.read_until(PROMPT, 5)
     expect_equal("Ctrl-C at the prompt keeps the new shell",
                  machine.run("echo alive"), "alive\n")
+
+    # A foreground subshell can ignore Ctrl-C. It must still be removed
+    # when its terminal owner dies and init has to start a new shell.
+    owner = re.search(r"^\s*(\d+) .* sh$", machine.run("ps"), re.M).group(1)
+    machine.send(b"usertests ignore-int-shell\r")
+    machine.read_until(BANNER, 10)
+    listing = machine.run("ps")
+    expect("foreground subshell active", listing.count(" sh\n") == 2, listing)
+    restart_shell(machine, "terminal owner loss", f"kill {owner}\r".encode())
+    listing = machine.run("ps")
+    expect("no ignored foreground job left", listing.count(" sh\n") == 1, listing)
 
 
 def check_terminal_handover(machine):

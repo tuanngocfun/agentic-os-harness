@@ -781,6 +781,7 @@ static void test_signals(void) {
     check("signal argument checks",
           signal(SIGKILL, SIG_IGN) == SIG_ERR &&
           signal(SIGSEGV, catch_signal) == SIG_ERR &&
+          is_error(kill(getpid(), SIGSEGV), SYSCALL_EINVAL) &&
           signal(SIGINT, (sighandler_t)&mask) == SIG_ERR &&
           is_error(syscall3(SYS_SIGNAL, SIGINT, (uint32_t)catch_signal, 0), SYSCALL_EFAULT) &&
           is_error(syscall3(SYS_SIGRETURN, 0, 0, 0), SYSCALL_EINVAL) &&
@@ -858,6 +859,34 @@ static void test_signals(void) {
           child > 0 && waitpid(child, &status, 0) == child && WTERMSIG(status) == SIGKILL &&
           caught == 3 && last_signal == SIGCHLD && !signal_error &&
           signal(SIGCHLD, SIG_DFL) == catch_signal);
+}
+
+/* The sender waits for its parent to actually block. No timing guess. */
+static void test_interrupted_waits(void) {
+    int parent = getpid();
+    int ok = signal(SIGINT, catch_signal) == SIG_DFL;
+    int initial = caught;
+
+    for (int i = 0; ok && i < 3; i++) {
+        uint32_t status = 0xcafe;
+        int child = fork();
+        if (child == 0) {
+            exit(child_blocked(parent) && kill(parent, SIGINT) == 0 ? 23 : 1);
+        }
+        if (child < 0) {
+            ok = 0;
+            break;
+        }
+        int result = i == 0 ? waitpid(child, &status, 0) :
+                     i == 1 ? poll(NULL, 0, 5000) : sleep_ms(5000);
+        ok = is_error(result, SYSCALL_EINTR) && status == 0xcafe &&
+             caught == initial + i + 1 && last_signal == SIGINT && !signal_error;
+        if (waitpid(child, &status, 0) != child || status != W_EXITCODE(23, 0)) {
+            ok = 0;
+        }
+    }
+    check("interrupted wait poll and sleep preserve child status",
+          signal(SIGINT, SIG_DFL) == catch_signal && ok);
 }
 
 static int test_signal_console(void) {
@@ -1166,6 +1195,13 @@ int main(int argc, char **argv) {
     if (argc == 2 && strcmp(argv[1], "signal-exec") == 0) {
         return after_signal_exec();
     }
+    if (argc == 2 && strcmp(argv[1], "ignore-int-shell") == 0) {
+        char *args[] = {"sh", NULL};
+        if (signal(SIGINT, SIG_IGN) != SIG_ERR) {
+            (void)exec("/sh", args);
+        }
+        return 1;
+    }
     if (argc == 2 && strcmp(argv[1], "signal-console") == 0) {
         return test_signal_console();
     }
@@ -1191,6 +1227,7 @@ int main(int argc, char **argv) {
     test_poll_pipe();
     test_poll_wait();
     test_signals();
+    test_interrupted_waits();
     test_processes();
     test_fork_limit();
     test_memory();

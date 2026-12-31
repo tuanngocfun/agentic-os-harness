@@ -1740,7 +1740,8 @@ static uint32_t syscall_handle(uint32_t syscall_num,
                 return SYSCALL_ESRCH;
             }
 
-            if (arg2 == 0 || arg2 >= NSIG) {
+            if (arg2 >= NSIG ||
+                (arg2 != SIGKILL && !(SIG_MASKABLE & (1u << arg2)))) {
                 return SYSCALL_EINVAL;
             }
 

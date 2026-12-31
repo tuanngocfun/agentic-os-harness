@@ -24,6 +24,7 @@ static uint32_t stack_pool[STACK_SLOTS * STACK_SLOT_SIZE];
 static uint16_t stack_free_bitmap = 0xFFFF;  // All 16 slots free initially
 
 static int process_fd_retain(enum process_fd_kind kind, int handle);
+static int process_signal_group(uint32_t pgid, uint32_t signum);
 
 int process_allow_test_marker(struct process *proc, uint32_t marker) {
     uint32_t word;
@@ -747,7 +748,7 @@ void process_mark_exit(struct process *proc, uint32_t exit_code) {
     if (proc->controls_terminal) {
         /* Free the terminal for the next shell and end the job it left. */
         proc->controls_terminal = 0;
-        (void)process_interrupt_group(console_get_foreground());
+        (void)process_signal_group(console_get_foreground(), SIGKILL);
         console_set_foreground(0);
     }
 
@@ -1159,7 +1160,7 @@ uint32_t process_stack_floor(const struct process *proc) {
     return proc && proc->stack_limit ? proc->stack_limit : USER_STACK_BOTTOM;
 }
 
-int process_interrupt_group(uint32_t pgid) {
+static int process_signal_group(uint32_t pgid, uint32_t signum) {
     int count = 0;
 
     if (pgid == 0) {
@@ -1172,11 +1173,15 @@ int process_interrupt_group(uint32_t pgid) {
             proc->is_protected || proc->controls_terminal) {
             continue;
         }
-        if (process_send_signal(proc, SIGINT) == 0) {
+        if (process_send_signal(proc, signum) == 0) {
             count++;
         }
     }
     return count;
+}
+
+int process_interrupt_group(uint32_t pgid) {
+    return process_signal_group(pgid, SIGINT);
 }
 
 void process_mark_fault_exit(struct process *proc, uint32_t signum,
