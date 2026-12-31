@@ -437,7 +437,6 @@ static void test_pipe_readers(void) {
     }
 }
 
-/* Check that a failed small write makes no partial change to the pipe. */
 static int collect_read(void *buffer, uint32_t size) {
     int status;
     while ((uint32_t)(status = aio_read_result(buffer, size)) == SYSCALL_EAGAIN) {
@@ -512,6 +511,7 @@ static void test_async_read(void) {
           collect_read(out, 1) == 1 && out[0] == 'A');
 }
 
+/* Check that a failed small write makes no partial change to the pipe. */
 static void test_nonblocking_io(void) {
     static char block[4096];
     char byte;

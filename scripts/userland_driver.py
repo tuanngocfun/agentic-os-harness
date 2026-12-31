@@ -210,12 +210,8 @@ def scenario_main(machine):
     check_shell_input(machine)
     check_failed_launches(machine)
     check_failed_copy(machine)
-    # Count a multi-sector ELF independently, using wc's three separators.
-    with open("build/user/usertests", "rb") as program:
-        data = program.read()
-    words = len(re.findall(rb"[^ \t\n]+", data))
-    expected = f"{data.count(bytes([10]))} {words} {len(data)}\n"
-    expect_equal("wc read-ahead across sectors", machine.run("wc usertests"), expected)
+    expected = usertests_counts()
+    expect_equal("wc across file buffers", machine.run("wc usertests"), expected)
     expect_equal("wc on synchronous pipe", machine.run("cat usertests | wc"), expected)
     expect("wc refuses files it would ignore",
            "usage" in machine.run("wc kept.txt readme.txt"))
@@ -637,6 +633,14 @@ def check_groups(machine):
     expect_equal("remove temporary program", machine.run("rm groupid"), "")
 
 
+def usertests_counts():
+    # Count a multi-sector ELF independently, using wc's three separators.
+    with open("build/user/usertests", "rb") as program:
+        data = program.read()
+    words = len(re.findall(rb"[^ \t\n]+", data))
+    return f"{data.count(bytes([10]))} {words} {len(data)}\n"
+
+
 def scenario_repeated_commands(machine):
     """Measure full serial command round trips. Time is diagnostic only."""
     boot(machine)
@@ -645,7 +649,8 @@ def scenario_repeated_commands(machine):
     expect("free reports both memory and disk", len(initial) == 2, initial)
     expect_equal("create a copy to replace", machine.run("cp readme.txt dest"), "")
     for command, result in (("id", "uid=0\n"), ("echo bench >> log", ""),
-                            ("cp readme.txt dest", "")):
+                            ("cp readme.txt dest", ""),
+                            ("wc usertests", usertests_counts())):
         expect_equal("warm up " + command, machine.run(command), result)
         samples = []
         for _ in range(100):

@@ -2,7 +2,8 @@
 #include "ulib.h"
 
 int main(int argc, char **argv) {
-    static char buffer[512];
+    /* Batch four file sectors per lookup. Keep streams at 512 bytes. */
+    char buffer[2048];
     uint32_t lines = 0;
     uint32_t words = 0;
     uint32_t bytes = 0;
@@ -24,19 +25,8 @@ int main(int argc, char **argv) {
             return 1;
         }
     }
-    count = read(fd, buffer, sizeof(buffer));
-    while (count > 0) {
+    while ((count = read(fd, buffer, argc > 1 ? sizeof(buffer) : 512)) > 0) {
         bytes += (uint32_t)count;
-        /* Overlap the next file sector with counting this one. Standard
-         * input may be a pipe or terminal and always uses ordinary read. */
-        int ahead = argc > 1 && count == (int)sizeof(buffer);
-        if (ahead) {
-            int status = aio_read_start(fd, bytes, sizeof(buffer));
-            if (status < 0) {
-                count = status;
-                break;
-            }
-        }
         for (int i = 0; i < count; i++) {
             char c = buffer[i];
             int space = c == ' ' || c == '\t' || c == '\n';
@@ -44,14 +34,6 @@ int main(int argc, char **argv) {
             lines += c == '\n';
             words += !space && !in_word;
             in_word = !space;
-        }
-        if (ahead) {
-            while ((uint32_t)(count = aio_read_result(buffer, sizeof(buffer))) ==
-                   SYSCALL_EAGAIN) {
-                (void)yield();
-            }
-        } else {
-            count = argc > 1 ? 0 : read(fd, buffer, sizeof(buffer));
         }
     }
     if (count < 0) {
