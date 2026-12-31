@@ -16,6 +16,39 @@
 static uint8_t disk[MAX_DISK_SECTORS * SECTOR_SIZE];
 static uint8_t pristine[sizeof(disk)];
 static uint32_t writes;
+static uint32_t flushes;
+static uint32_t fail_flush = NO_FAULT;
+
+/* Record atomic sector commands for the bounded power-cut model below. */
+static struct {
+    uint32_t lba;
+    uint8_t data[SECTOR_SIZE];
+} events[32];
+static uint32_t event_count;
+static int recording;
+
+static void record(uint32_t lba, const void *data) {
+    if (recording) {
+        if (event_count >= sizeof(events) / sizeof(events[0])) {
+            abort();
+        }
+        events[event_count].lba = lba;
+        if (data) {
+            memcpy(events[event_count].data, data, SECTOR_SIZE);
+        }
+        event_count++;
+    }
+}
+
+static int disk_flush(struct block_device *dev) {
+    (void)dev;
+    if (flushes++ == fail_flush) {
+        return BLKDEV_EIO;
+    }
+    record(NO_FAULT, NULL);
+    return BLKDEV_SUCCESS;
+}
+
 static uint32_t fail_at = NO_FAULT;
 static int fail_forever;
 static uint32_t unreadable = NO_FAULT;
@@ -51,14 +84,17 @@ static int disk_write(struct block_device *dev, uint32_t lba,
         }
         return BLKDEV_EIO;
     }
+    record(lba, buffer);
     memcpy(disk + lba * SECTOR_SIZE, buffer, SECTOR_SIZE);
     return BLKDEV_SUCCESS;
 }
 
 static struct block_device device = {
+    .type = BLKDEV_TYPE_ATA,
     .sector_size = SECTOR_SIZE,
     .read_sector = disk_read,
     .write_sector = disk_write,
+    .flush = disk_flush,
 };
 
 static int load(const char *path) {
@@ -151,40 +187,15 @@ static int op_overwrite_moving(void) {
 struct operation {
     const char *name;
     int (*run)(void);
-    /* Bytes of "/old" that a failure may leave replaced, sector by sector. */
-    uint32_t start;
-    uint32_t end;
 };
 
 static const char *const files[] = {"/old", "/blocked", "/wall"};
 
-/*
- * Each file has its old size and contents, except that every sector's share of
- * the range being replaced may be wholly new instead.
- */
-static int file_is_intact(const char *path, const struct operation *op) {
+static int file_is_intact(const char *path) {
     uint8_t buffer[sizeof(old_data) + 1];
-    uint32_t start = strcmp(path, "/old") == 0 ? op->start : 0;
-    uint32_t end = strcmp(path, "/old") == 0 ? op->end : 0;
-    uint32_t next;
 
-    if (simplefs_read(path, 0, buffer, sizeof(buffer)) !=
-            (int)sizeof(old_data) ||
-        memcmp(buffer, old_data, start) != 0 ||
-        memcmp(buffer + end, old_data + end, sizeof(old_data) - end) != 0) {
-        return 0;
-    }
-    for (; start < end; start = next) {
-        next = (start / SECTOR_SIZE + 1) * SECTOR_SIZE;
-        if (next > end) {
-            next = end;
-        }
-        if (memcmp(buffer + start, old_data + start, next - start) != 0 &&
-            memcmp(buffer + start, new_data, next - start) != 0) {
-            return 0;
-        }
-    }
-    return 1;
+    return simplefs_read(path, 0, buffer, sizeof(buffer)) == (int)sizeof(old_data) &&
+           memcmp(buffer, old_data, sizeof(old_data)) == 0;
 }
 
 static void die(const char *name, uint32_t fault, const char *what) {
@@ -242,7 +253,7 @@ static int try_fault(const struct operation *op, uint32_t fault,
     fail_at = NO_FAULT;
 
     for (int i = 0; i < 3; i++) {
-        require(file_is_intact(files[i], op), name, fault, "file was damaged");
+        require(file_is_intact(files[i]), name, fault, "file was damaged");
     }
 
     require(simplefs_stat("/fresh", &info) == VFS_ENOENT, name, fault,
@@ -254,7 +265,7 @@ static int try_fault(const struct operation *op, uint32_t fault,
                     (int)sizeof(new_data),
             name, fault, "cannot write afterwards");
     for (int i = 0; i < 3; i++) {
-        require(file_is_intact(files[i], op), name, fault,
+        require(file_is_intact(files[i]), name, fault,
                 "file was overwritten afterwards");
     }
     require(simplefs_unlink("/probe") == VFS_SUCCESS, name, fault, "unlink");
@@ -267,7 +278,7 @@ static int try_fault(const struct operation *op, uint32_t fault,
     for (int i = 0; i < 3; i++) {
         require(simplefs_stat(files[i], &info) == VFS_SUCCESS &&
                     info.size == sizeof(old_data) &&
-                    file_is_intact(files[i], op),
+                    file_is_intact(files[i]),
                 name, fault, "file changed after mounting again");
     }
     require(op->run() >= 0, name, fault, "cannot be repeated afterwards");
@@ -445,20 +456,214 @@ static void check_modes(const char *image) {
     puts("[PASS] all 512 modes for owner, group, other and root, legacy files and failed chmod");
 }
 
+/* Set up two durable files with free sectors after /old. */
+static void prepare_disk(uint32_t available) {
+    device.sector_count = SIMPLEFS_DATA_START + 2 + 6 + available;
+    memset(disk, 0xAC, device.sector_count * SECTOR_SIZE);
+    require(simplefs_format(&device) == VFS_SUCCESS &&
+            simplefs_open("/gap", VFS_O_CREAT, NULL) == VFS_SUCCESS &&
+            simplefs_write("/gap", 0, new_data, 700) == 700 &&
+            simplefs_open("/old", VFS_O_CREAT, NULL) == VFS_SUCCESS &&
+            simplefs_write("/old", 0, old_data, sizeof(old_data)) ==
+                (int)sizeof(old_data) &&
+            disk_flush(&device) == BLKDEV_SUCCESS,
+            "staged write", 0, "setup");
+    writes = flushes = 0;
+}
+
+static void check_staging_errors(void) {
+    const char *name = "staged write";
+    struct simplefs_file_info info;
+    uint32_t total;
+    uint32_t free_sectors;
+
+    struct block_device missing = device;
+    missing.flush = NULL;
+    prepare_disk(5);
+    require(simplefs_mount(&missing) == VFS_EINVAL && !writes,
+            name, 0, "mounted a persistent disk without flush support");
+    prepare_disk(5);
+    require(simplefs_write("/old", 1, new_data, 1) == VFS_ENOSPC &&
+            !writes && file_is_intact("/old"),
+            name, 0, "fell back to an in-place overwrite");
+    prepare_disk(6);
+    require(simplefs_stat("/old", &info) == VFS_SUCCESS,
+            name, 0, "missing file");
+    unreadable = info.start_sector + 5;
+    require(op_overwrite() == VFS_EIO, name, 0, "lost read error");
+    unreadable = NO_FAULT;
+    fail_flush = flushes;
+    require(op_overwrite() == VFS_EIO && file_is_intact("/old"),
+            name, 0, "lost data flush or damaged old bytes");
+    simplefs_usage(&total, &free_sectors);
+    require(free_sectors == 6, name, 0, "reservation leaked");
+
+    fail_flush = flushes + 1;
+    require(op_overwrite() == VFS_EIO &&
+            simplefs_open("/probe", VFS_O_CREAT, NULL) == VFS_EIO,
+            name, 1, "uncertain publication allowed reuse");
+    fail_flush = flushes;
+    require(simplefs_mount(&device) == VFS_EIO, name, 1, "ignored dirty remount");
+    fail_flush = NO_FAULT;
+    require(simplefs_mount(&device) == VFS_SUCCESS &&
+            simplefs_stat("/old", &info) == VFS_SUCCESS &&
+            simplefs_write("/old", info.size + 5, "Z", 1) == 1,
+            name, 1, "cannot recover");
+    uint8_t tail[6];
+    require(simplefs_read("/old", info.size, tail, sizeof(tail)) == 6 &&
+            memcmp(tail, "\0\0\0\0\0Z", 6) == 0,
+            name, 1, "gap was not zero-filled");
+    puts("[PASS] staging space, read errors, failed barriers, remount and zeroed gaps");
+}
+
+/* Compare writes around sector boundaries and EOF with a byte array. */
+static void check_write_boundaries(void) {
+    static const uint32_t edges[] = {
+        0, 1, 511, 512, 513, 1023, 1024, 1025, 2999, 3000, 3001
+    };
+    uint8_t expected[sizeof(old_data) + sizeof(new_data)];
+    uint8_t actual[sizeof(expected)];
+    uint32_t cases = 0;
+
+    for (size_t i = 0; i < sizeof(edges) / sizeof(edges[0]); i++) {
+        for (size_t j = 0; j < sizeof(edges) / sizeof(edges[0]); j++) {
+            uint32_t offset = edges[i];
+            uint32_t count = edges[j];
+            uint32_t size = sizeof(old_data);
+
+            prepare_disk(14);
+            memset(expected, 0, sizeof(expected));
+            memcpy(expected, old_data, sizeof(old_data));
+            memcpy(expected + offset, new_data, count);
+            if (count && offset + count > size) {
+                size = offset + count;
+            }
+            require(simplefs_write("/old", offset, new_data, count) == (int)count &&
+                    simplefs_mount(&device) == VFS_SUCCESS &&
+                    simplefs_read("/old", 0, actual, sizeof(actual)) == (int)size &&
+                    memcmp(expected, actual, size) == 0,
+                    "write boundaries", cases, "wrong contents after remount");
+            cases++;
+        }
+    }
+    printf("[PASS] %u remounted sector and EOF boundary writes\n", cases);
+}
+
+static int op_patch_byte(void) {
+    return simplefs_write("/old", 1, new_data, 1);
+}
+
+static int op_append(void) {
+    return simplefs_write("/old", sizeof(old_data), new_data, 700);
+}
+
+static void apply_event(uint8_t *image, uint32_t index) {
+    memcpy(image + events[index].lba * SECTOR_SIZE, events[index].data, SECTOR_SIZE);
+}
+
+/*
+ * Between successful flushes, any subset of completed atomic sector writes
+ * might have reached stable storage. Every shorter prefix is also a subset.
+ * Replaying selected writes in issue order respects same-sector ordering.
+ */
+static uint32_t check_cuts(const char *name, int (*run)(void),
+                           const uint8_t *expected, int size) {
+    uint8_t probe[sizeof(old_data)];
+    uint8_t actual[sizeof(old_data) + 701];
+    uint32_t first = 0;
+    uint32_t cases = 0;
+    struct simplefs_file_info old;
+    struct simplefs_file_info reused;
+
+    prepare_disk(14);
+    uint32_t bytes = device.sector_count * SECTOR_SIZE;
+    memcpy(pristine, disk, bytes);
+    memset(probe, 0x33, sizeof(probe));
+    require(simplefs_stat("/old", &old) == VFS_SUCCESS, name, 0, "setup");
+    event_count = 0;
+    recording = 1;
+    require(run() >= 0 && simplefs_read("/old", 0, actual, sizeof(actual)) == size &&
+            (size <= 0 || memcmp(actual, expected, (size_t)size) == 0),
+            name, 0, "incorrect committed contents");
+    printf("[IO] %s: sector writes=%u, flushes=%u\n", name, writes, flushes);
+    if (run == op_append) {
+        require(writes == 4 && flushes == 1, name, 0, "append rewrote old sectors");
+    } else {
+        if (run == op_overwrite || run == op_patch_byte) {
+            require(writes == 7 && flushes == 2, name, 0, "unexpected patch I/O cost");
+        }
+        /* Immediately overwrite the old run with unrelated contents. */
+        require(simplefs_open("/probe", VFS_O_CREAT, NULL) == VFS_SUCCESS &&
+                simplefs_write("/probe", 0, probe, sizeof(probe)) == (int)sizeof(probe) &&
+                simplefs_stat("/probe", &reused) == VFS_SUCCESS &&
+                reused.start_sector == old.start_sector, name, 0, "no reuse");
+    }
+    recording = 0;
+
+    for (uint32_t last = 0; last <= event_count; last++) {
+        if (last < event_count && events[last].lba != NO_FAULT) {
+            continue;
+        }
+        require(last - first <= 12, name, last, "too many pending writes");
+        for (uint32_t mask = 0; mask < (1u << (last - first)); mask++) {
+            memcpy(disk, pristine, bytes);
+            for (uint32_t i = first; i < last; i++) {
+                if (mask & (1u << (i - first))) {
+                    apply_event(disk, i);
+                }
+            }
+            require(simplefs_mount(&device) == VFS_SUCCESS, name, cases,
+                    "cannot mount after power cut");
+            int n = simplefs_read("/old", 0, actual, sizeof(actual));
+            require((n == (int)sizeof(old_data) && !memcmp(actual, old_data, sizeof(old_data))) ||
+                    (n == size && (size <= 0 || !memcmp(actual, expected, (size_t)size))),
+                    name, cases, "mixed file after power cut");
+            n = simplefs_read("/probe", 0, actual, sizeof(actual));
+            require(n == VFS_ENOENT || n == 0 ||
+                    (n == (int)sizeof(probe) && !memcmp(actual, probe, sizeof(probe))),
+                    name, cases, "mixed probe after power cut");
+            require(simplefs_read("/gap", 0, actual, sizeof(actual)) == 700 &&
+                    !memcmp(actual, new_data, 700), name, cases, "neighbor changed");
+            cases++;
+        }
+        for (uint32_t i = first; i < last; i++) {
+            apply_event(pristine, i);
+        }
+        first = last + 1;
+    }
+    return cases;
+}
+
+static void check_power_cuts(void) {
+    uint8_t expected[sizeof(old_data) + 700];
+    uint32_t cases = 0;
+
+    memcpy(expected, old_data, sizeof(old_data));
+    memcpy(expected + sizeof(old_data), new_data, 700);
+    cases += check_cuts("append 700 to 3000", op_append, expected, sizeof(expected));
+    expected[1] = new_data[0];
+    cases += check_cuts("patch 1 of 3000", op_patch_byte, expected, sizeof(old_data));
+    expected[1] = old_data[1];
+    memcpy(expected + OVERWRITE_START, new_data, OVERWRITE_SIZE);
+    cases += check_cuts("patch 2000 of 3000", op_overwrite, expected, sizeof(old_data));
+    cases += check_cuts("copy over", op_copy_replace, new_data, 700);
+    cases += check_cuts("truncate", op_truncate, NULL, 0);
+    cases += check_cuts("unlink", op_unlink, NULL, VFS_ENOENT);
+    printf("[PASS] %u power-cut snapshots preserve whole file versions and safe reuse\n", cases);
+}
+
 static int run_faults(const char *image) {
     static const struct operation operations[] = {
-        {"truncate", op_truncate, 0, 0},
-        {"create", op_create, 0, 0},
-        {"copy to new file", op_copy_new, 0, 0},
-        {"replace by copying", op_copy_replace, 0, 0},
-        {"grow in place", op_grow, 0, 0},
-        {"grow by moving", op_grow_moving, 0, 0},
-        {"unlink", op_unlink, 0, 0},
-        {"overwrite", op_overwrite, OVERWRITE_START,
-         OVERWRITE_START + OVERWRITE_SIZE},
-        {"overwrite and grow", op_overwrite_grow, ACROSS_START,
-         sizeof(old_data)},
-        {"overwrite and move", op_overwrite_moving, 0, 0},
+        {"truncate", op_truncate},
+        {"create", op_create},
+        {"copy to new file", op_copy_new},
+        {"replace by copying", op_copy_replace},
+        {"grow in place", op_grow},
+        {"grow by moving", op_grow_moving},
+        {"unlink", op_unlink},
+        {"overwrite", op_overwrite},
+        {"overwrite and grow", op_overwrite_grow},
+        {"overwrite and move", op_overwrite_moving},
     };
     uint32_t cases = 0;
 
@@ -480,6 +685,9 @@ static int run_faults(const char *image) {
     printf("[PASS] %u failed writes left files and free space intact\n", cases);
     check_modes(image);
     check_copy(image);
+    check_staging_errors();
+    check_write_boundaries();
+    check_power_cuts();
     check_directory_error(image, DIR_STORED);
     check_directory_error(image, DIR_UNREADABLE);
     puts("[PASS] uncertain directory writes block further use until remount");

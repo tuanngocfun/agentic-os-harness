@@ -635,6 +635,21 @@ def scenario_write_error(machine):
     power_off(machine)
 
 
+def scenario_overwrite_error(machine):
+    """The disk rejects the data flush of the first patch to a copy."""
+    boot(machine)
+    expect_equal("prepare overwrite fixture", machine.run("cp readme.txt ut.patch"), "")
+    before = free_values(machine)
+    expect_equal("failed write and retry through a single open descriptor",
+                 machine.run("usertests overwrite-error"),
+                 "ok   read original\n"
+                 "ok   failed overwrite keeps offset\n"
+                 "ok   failed overwrite keeps contents\n"
+                 "ok   overwrite retry succeeds\n")
+    expect_equal("no space was lost", free_values(machine), before)
+    power_off(machine)
+
+
 def scenario_read_error(machine):
     """From the first sync on, readme.txt and the last entries are unreadable."""
     boot(machine)
@@ -723,6 +738,7 @@ SCENARIOS = {
     "damaged": scenario_damaged,
     "write-error": scenario_write_error,
     "read-error": scenario_read_error,
+    "overwrite-error": scenario_overwrite_error,
     "flush-reboot": lambda guest: scenario_flush_error(guest, "reboot"),
     "flush-poweroff": lambda guest: scenario_flush_error(guest, "poweroff"),
     "first-launch": scenario_first_launch,

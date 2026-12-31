@@ -44,6 +44,34 @@ static void test_files(void) {
     check("open missing", is_error(open("/ut.tmp", O_RDONLY), SYSCALL_ENOENT));
 }
 
+/* A private blkdebug image fails the first flush after creating /ut.patch. */
+static int test_overwrite_error(void) {
+    static char original[512];
+    static char data[512];
+    int fd = open("/ut.patch", O_RDWR);
+    int size = read(fd, original, sizeof(original));
+
+    check("read original", fd >= 0 && size > 1 && size < (int)sizeof(original) &&
+          original[1] != 'X');
+    check("failed overwrite keeps offset",
+          lseek(fd, 1, SYS_SEEK_SET) == 1 &&
+          is_error(write(fd, "X", 1), SYSCALL_EIO) &&
+          lseek(fd, 0, SYS_SEEK_CUR) == 1);
+    check("failed overwrite keeps contents",
+          size > 1 && lseek(fd, 0, SYS_SEEK_SET) == 0 &&
+          read(fd, data, sizeof(data)) == size &&
+          memcmp(data, original, (size_t)size) == 0);
+
+    original[1] = 'X';
+    check("overwrite retry succeeds",
+          size > 1 && lseek(fd, 1, SYS_SEEK_SET) == 1 &&
+          write(fd, "X", 1) == 1 && lseek(fd, 0, SYS_SEEK_SET) == 0 &&
+          read(fd, data, sizeof(data)) == size &&
+          memcmp(data, original, (size_t)size) == 0);
+    (void)close(fd);
+    return failures;
+}
+
 /* Interleaved appends force one file to move while the other stays put. */
 static void test_growth(void) {
     static unsigned char block[700];
@@ -826,6 +854,9 @@ static void test_long_line(void) {
 }
 
 int main(int argc, char **argv) {
+    if (argc == 2 && strcmp(argv[1], "overwrite-error") == 0) {
+        return test_overwrite_error();
+    }
     if (argc == 2 && strcmp(argv[1], "poll-console") == 0) {
         return test_poll_console();
     }
