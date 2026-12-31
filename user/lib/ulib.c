@@ -59,6 +59,27 @@ int kill(int pid, int signal) {
     return syscall3(SYS_KILL, (uint32_t)pid, (uint32_t)signal, 0);
 }
 
+/* Entered directly from the kernel with an ordinary i386 call frame. */
+static void signal_trampoline(int signum, sighandler_t handler) {
+    handler(signum);
+    (void)syscall3(SYS_SIGRETURN, 0, 0, 0);
+    __builtin_trap();
+}
+
+sighandler_t signal(int signum, sighandler_t handler) {
+    uint32_t old = (uint32_t)syscall3(SYS_SIGNAL, (uint32_t)signum,
+                                      (uint32_t)handler, (uint32_t)signal_trampoline);
+    return old >= USER_SPACE_END ? SIG_ERR : (sighandler_t)old;
+}
+
+int sigprocmask(int how, const sigset_t *set, sigset_t *oldset) {
+    return syscall3(SYS_SIGPROCMASK, (uint32_t)how, (uint32_t)set, (uint32_t)oldset);
+}
+
+sigset_t sigpending_mask(void) {
+    return (sigset_t)syscall3(SYS_SIGPENDING, 0, 0, 0);
+}
+
 int setpgid(int pid, int pgid) {
     return syscall3(SYS_SETPGID, (uint32_t)pid, (uint32_t)pgid, 0);
 }
@@ -494,6 +515,7 @@ const char *error_text(int error) {
         case SYSCALL_ENOMEM: return "out of memory";
         case SYSCALL_E2BIG:  return "argument list too long";
         case SYSCALL_EPIPE:  return "broken pipe";
+        case SYSCALL_EINTR:  return "interrupted by signal";
         case SYSCALL_ESRCH:  return "no such process";
         case SYSCALL_EBUSY:  return "file is in use";
         default:             return "unknown error";

@@ -39,6 +39,18 @@ int setgid(uint32_t gid);
 /* Only uid 0 can change identity. Dropping privileges is irreversible. */
 int setuid(uint32_t uid);
 int kill(int pid, int signal);
+
+/* SIGINT, SIGTERM and SIGCHLD. A caught signal interrupts a blocking call
+ * with EINTR. Another handler runs only after the first one returns. */
+typedef void (*sighandler_t)(int);
+typedef uint32_t sigset_t;
+#define SIG_DFL ((sighandler_t)SIGNAL_DEFAULT)
+#define SIG_IGN ((sighandler_t)SIGNAL_IGNORE)
+#define SIG_ERR ((sighandler_t)-1)
+sighandler_t signal(int signum, sighandler_t handler);
+/* Use 1u << signum. NULL set queries only. SIGKILL is never blocked. */
+int sigprocmask(int how, const sigset_t *set, sigset_t *oldset);
+sigset_t sigpending_mask(void);
 int setpgid(int pid, int pgid);
 int tcsetpgrp(int pgid);
 int sleep_ms(uint32_t milliseconds);

@@ -403,6 +403,7 @@ static uint32_t syscall_exec(uint32_t path_ptr,
 
     old_process_cr3 = current->cr3;
     process_fd_close_on_exec(current);
+    process_signal_exec(current);
     exec_adopt_image(current, &image, kernel_path);
 
     paging_switch_directory(image.cr3);
@@ -902,12 +903,51 @@ static int is_ring3(uint32_t caller_cs) {
     return (caller_cs & 0x03) == 0x03;
 }
 
+static uint32_t syscall_sigprocmask(struct process *proc, uint32_t how,
+                                    uint32_t set, uint32_t oldset) {
+    uint32_t before = proc->signals.mask;
+    uint32_t after = before;
+    uint32_t bits;
+
+    /* Copy input before writing the result so both pointers can alias.
+     * A failed copy in either direction must leave the mask unchanged. */
+    if (set) {
+        if (copy_from_user(&bits, set, sizeof(bits)) != UACCESS_SUCCESS) {
+            return SYSCALL_EFAULT;
+        }
+        switch (how) {
+            case SIG_BLOCK:   after |= bits; break;
+            case SIG_UNBLOCK: after &= ~bits; break;
+            case SIG_SETMASK: after = bits; break;
+            default: return SYSCALL_EINVAL;
+        }
+    }
+    if (oldset && copy_to_user(oldset, &before, sizeof(before)) != UACCESS_SUCCESS) {
+        return SYSCALL_EFAULT;
+    }
+    proc->signals.mask = after & SIG_MASKABLE;
+    return SYSCALL_SUCCESS;
+}
+
 /* System calls the shell and its programs rely on. Ring 3 is checked already. */
 static uint32_t syscall_userland(uint32_t syscall_num, uint32_t arg1,
                                  uint32_t arg2, uint32_t arg3,
                                  struct process *current,
                                  struct syscall_dispatch_control *control) {
     switch (syscall_num) {
+        case SYS_SIGPROCMASK:
+            return syscall_sigprocmask(current, arg1, arg2, arg3);
+        case SYS_SIGNAL:
+            return process_signal_install(current, arg1, arg2, arg3);
+        case SYS_SIGRETURN:
+            if (!control || !control->frame || !current->signals.active) {
+                return SYSCALL_EINVAL;
+            }
+            *control->frame = current->signals.saved_frame;
+            current->signals.mask = current->signals.saved_mask;
+            current->signals.active = 0;
+            /* syscall_dispatch writes this value into the resumed EAX. */
+            return control->frame->eax;
         case SYS_DUP2: {
             int fd = process_fd_duplicate(current, (int)arg1, (int)arg2);
             return fd < 0 ? syscall_from_vfs_status(fd) : (uint32_t)fd;
@@ -1732,6 +1772,9 @@ static uint32_t syscall_handle(uint32_t syscall_num,
             return current->pending_signals;
         }
 
+        case SYS_SIGPROCMASK:
+        case SYS_SIGNAL:
+        case SYS_SIGRETURN:
         case SYS_DUP2:
         case SYS_LSEEK:
         case SYS_READDIR:

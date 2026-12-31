@@ -227,6 +227,12 @@ def scenario_main(machine):
     expect("poll reports terminal EOF once",
            "ok   poll console EOF\n" in text, text)
 
+    machine.send(b"usertests signal-console\r")
+    machine.read_until(b"waiting for interrupt\r\n", 10)
+    machine.send(b"\x03")
+    text = machine.read_until(PROMPT, 10)
+    expect("foreground program handles Ctrl-C", "ok   caught Ctrl-C\n" in text, text)
+
     text = machine.run("usertests", 90)
     expect("usertests", "usertests: all passed" in text and "FAIL" not in text,
            "\n".join(line for line in text.splitlines()
@@ -238,6 +244,11 @@ def scenario_main(machine):
                  "hangup cannot appear as a timeout on an infinite wait",
                  "poll wakes for the second descriptor before the deadline",
                  "dropped uid and same-user signal", "group range",
+                 "masked signals coalesce",
+                 "masked child stays blocked and caught signal interrupts read",
+                 "exec resets caught signals and retains mask pending and ignore",
+                 "handler return restores masks and delivers deferred signal once",
+                 "kill bypasses mask and child handler preserves wait status",
                  "4096 heap cycles reuse a pinned gap",
                  "fork isolates heap metadata and data", "heap trim releases pages",
                  "64 exits release heap frames and descriptors",

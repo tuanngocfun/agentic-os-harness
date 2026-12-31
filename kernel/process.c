@@ -1,4 +1,5 @@
 #include "process.h"
+#include "elf.h"
 #include "paging.h"
 #include "scheduler.h"
 #include "string.h"
@@ -518,7 +519,9 @@ struct process *process_fork(struct process *parent,
     child->parent_pid = parent->pid;
     child->block_reason = BLOCK_NONE;
     child->blocked_fd = -1;
-    process_signal_init(child);
+    /* A fork inside a handler must be able to return in both processes.
+     * Pending signals and the cause of death are not inherited. */
+    child->signals = parent->signals;
     child->heap_start = parent->heap_start;
     child->heap_end = parent->heap_end;
     child->stack_limit = parent->stack_limit;
@@ -766,8 +769,6 @@ void process_mark_exit(struct process *proc, uint32_t exit_code) {
         proc->waited = 1;
         return;
     }
-    (void)process_send_signal(parent, SIGCHLD);
-
     if (parent->state == PROCESS_BLOCKED && parent->waiting_for_child &&
         (parent->wait_target_pid == (uint32_t)-1 ||
          parent->wait_target_pid == proc->pid)) {
@@ -782,6 +783,8 @@ void process_mark_exit(struct process *proc, uint32_t exit_code) {
         proc->waited = 1;
         scheduler_wake(parent);
     }
+    /* A matching wait has already completed. Never replace its PID with EINTR. */
+    (void)process_send_signal(parent, SIGCHLD);
 }
 
 void process_mark_signal_exit(struct process *proc, uint32_t signum) {
@@ -981,12 +984,8 @@ static void process_check_stacks(void) {
     }
 }
 
-void process_complete_context_switch(void) {
-    struct process *current = process_get_current();
-
-    process_check_stacks();
-
-    if (current && current->wait_completion_pending) {
+static void process_complete_io(struct process *current) {
+    if (current->wait_completion_pending) {
         if (current->wait_status_ptr &&
             copy_to_user(current->wait_status_ptr,
                          &current->wait_result_status,
@@ -998,10 +997,17 @@ void process_complete_context_switch(void) {
         current->wait_result_status = 0;
         current->wait_completion_pending = 0;
     }
+    process_complete_pipe_io(current);
+    process_complete_console_read(current);
+    process_complete_poll(current);
+}
+
+void process_complete_context_switch(void) {
+    struct process *current = process_get_current();
+
+    process_check_stacks();
     if (current) {
-        process_complete_pipe_io(current);
-        process_complete_console_read(current);
-        process_complete_poll(current);
+        process_complete_io(current);
     }
 
     for (int i = 0; i < MAX_PROCESSES; i++) {
@@ -1034,22 +1040,95 @@ void process_signal_init(struct process *proc) {
     if (!proc) {
         return;
     }
+    memset(&proc->signals, 0, sizeof(proc->signals));
     proc->pending_signals = 0;
     proc->killed_by_signal = 0;
 }
 
+static struct signal_action *signal_action_for(struct process *proc,
+                                                uint32_t signum) {
+    switch (signum) {
+        case SIGINT:  return &proc->signals.actions[0];
+        case SIGTERM: return &proc->signals.actions[1];
+        case SIGCHLD: return &proc->signals.actions[2];
+        default: return NULL;
+    }
+}
+
+void process_signal_exec(struct process *proc) {
+    /* Old code and context disappear. Keep the mask, pending bits and ignores. */
+    for (unsigned i = 0; i < sizeof(proc->signals.actions) /
+                             sizeof(proc->signals.actions[0]); i++) {
+        struct signal_action *action = &proc->signals.actions[i];
+        if (action->handler != SIGNAL_IGNORE) {
+            action->handler = SIGNAL_DEFAULT;
+            action->trampoline = 0;
+        }
+    }
+    proc->signals.active = 0;
+}
+
+/* Only permanent, read-only pages of the loaded user image are eligible.
+ * A writable page shared by fork can be temporarily read-only (PAGE_COW). */
+static int signal_code_address(struct process *proc, uint32_t addr) {
+    return addr >= ELF_USER_LOAD_MIN && addr < ELF_USER_LOAD_MAX &&
+           paging_is_user_accessible(addr) &&
+           !(paging_get_page_flags_in_directory(proc->cr3, addr) &
+             (PAGE_WRITABLE | PAGE_COW));
+}
+
+uint32_t process_signal_install(struct process *proc, uint32_t signum,
+                                uint32_t handler, uint32_t trampoline) {
+    struct signal_action *action = signal_action_for(proc, signum);
+    uint32_t old;
+
+    if (!action) {
+        return SYSCALL_EINVAL;
+    }
+    if (handler > SIGNAL_IGNORE &&
+        (!signal_code_address(proc, handler) ||
+         !signal_code_address(proc, trampoline))) {
+        return SYSCALL_EFAULT;
+    }
+    old = action->handler;
+    action->handler = handler;
+    action->trampoline = handler > SIGNAL_IGNORE ? trampoline : 0;
+    if (handler == SIGNAL_IGNORE || (handler == SIGNAL_DEFAULT && signum == SIGCHLD)) {
+        proc->pending_signals &= ~(1u << signum);
+    }
+    return old;
+}
+
 int process_send_signal(struct process *proc, uint32_t signum) {
-    if (!proc || (signum != SIGKILL && signum != SIGTERM &&
-                  signum != SIGINT && signum != SIGCHLD) ||
-        proc->state == PROCESS_DEAD || proc->state == PROCESS_ZOMBIE) {
+    if (!proc || proc->state == PROCESS_DEAD || proc->state == PROCESS_ZOMBIE) {
         return -1;
     }
-    if (proc->state == PROCESS_BLOCKED && signum != SIGCHLD) {
-        /* It may never run again on its own, so end it right here. */
-        process_mark_signal_exit(proc, signum);
+    struct signal_action *action = signal_action_for(proc, signum);
+    if (!action && signum != SIGKILL) {
+        return -1;
+    }
+    uint32_t handler = action ? action->handler : SIGNAL_DEFAULT;
+    if (handler == SIGNAL_IGNORE || (handler == SIGNAL_DEFAULT && signum == SIGCHLD)) {
         return 0;
     }
-    proc->pending_signals |= 1u << signum;
+    uint32_t bit = 1u << signum;
+    proc->pending_signals |= bit;
+    if (proc->state != PROCESS_BLOCKED || (proc->signals.mask & bit)) {
+        return 0;
+    }
+    if (handler == SIGNAL_DEFAULT) {
+        /* It may never run again on its own, so end it right here. */
+        process_mark_signal_exit(proc, signum);
+    } else if (!proc->signals.active) {
+        /* The blocked operation has no result yet. Leave pipe/console data
+         * untouched, and keep any future child exit available for waitpid. */
+        process_cancel_wait(proc);
+        proc->blocked_fd = -1;
+        proc->blocked_buffer = 0;
+        proc->blocked_count = 0;
+        ((struct interrupt_frame *)proc->esp)->eax = SYSCALL_EINTR;
+        scheduler_wake(proc);
+    }
     return 0;
 }
 
@@ -1109,43 +1188,74 @@ void process_mark_fault_exit(struct process *proc, uint32_t signum,
     process_mark_exit(proc, exit_code);
 }
 
+static int start_signal_handler(struct process *proc, struct interrupt_frame *frame,
+                                uint32_t signum, const struct signal_action *action) {
+    /* Finish any I/O that already woke this task before saving its return
+     * value. A still-blocked task instead wakes with EINTR above. */
+    process_complete_io(proc);
+
+    /* i386 cdecl stack at trampoline entry, with ESP+4 aligned to 16 bytes.
+     * Only the call arguments live on the user stack. No user memory is
+     * consulted to restore registers on SYS_SIGRETURN. */
+    uint32_t args[3] = {0, signum, action->handler};
+    uint32_t sp = ((frame->user_esp - 8u) & ~15u) - 4u;
+    if (frame->user_esp > USER_STACK_TOP || sp < process_stack_floor(proc) ||
+        sp > USER_STACK_TOP - sizeof(args) ||
+        copy_to_user(sp, args, sizeof(args)) != UACCESS_SUCCESS) {
+        return 0;
+    }
+    proc->signals.saved_frame = *frame;
+    proc->signals.saved_mask = proc->signals.mask;
+    proc->signals.active = 1;
+    proc->signals.mask |= 1u << signum;
+
+    frame->ds = frame->es = frame->fs = frame->gs = 0x23;
+    frame->eflags = 0x202;
+    frame->user_esp = sp;
+    frame->eip = action->trampoline;
+    return 1;
+}
+
 uint32_t process_deliver_signals(uint32_t frame_esp) {
+    static const uint32_t priority[] = {SIGKILL, SIGTERM, SIGINT, SIGCHLD};
+
     while (1) {
         struct process *current = process_get_current();
-        if (!current || current->state != PROCESS_RUNNING) {
-            return frame_esp;
-        }
         struct interrupt_frame *frame = (struct interrupt_frame *)frame_esp;
-        if (!frame || (frame->cs & 3) != 3) {
+        if (!current || !frame || (frame->cs & 3) != 3) {
             return frame_esp;
         }
-
-        if (current->pending_signals & (1u << SIGKILL)) {
-            current->pending_signals &= ~(1u << SIGKILL);
-            current->killed_by_signal = SIGKILL;
-            process_mark_exit(current, 0);
+        uint32_t ready = current->pending_signals & ~current->signals.mask;
+        if (!ready) {
+            return frame_esp;
+        }
+        for (unsigned i = 0; i < sizeof(priority) / sizeof(priority[0]); i++) {
+            uint32_t signum = priority[i];
+            if (!(ready & (1u << signum))) {
+                continue;
+            }
+            struct signal_action *action = signal_action_for(current, signum);
+            if (action && action->handler > SIGNAL_IGNORE) {
+                if (current->signals.active) {
+                    continue;
+                }
+                current->pending_signals &= ~(1u << signum);
+                if (start_signal_handler(current, frame, signum, action)) {
+                    return frame_esp;
+                }
+                process_mark_fault_exit(current, SIGSEGV, 0);
+            } else {
+                current->pending_signals &= ~(1u << signum);
+                if (signum == SIGCHLD || (action && action->handler == SIGNAL_IGNORE)) {
+                    continue;
+                }
+                process_mark_signal_exit(current, signum);
+            }
             frame_esp = scheduler_exit_current(frame_esp);
-            continue;
+            break;
         }
-        if (current->pending_signals & (1u << SIGTERM)) {
-            current->pending_signals &= ~(1u << SIGTERM);
-            current->killed_by_signal = SIGTERM;
-            process_mark_exit(current, 0);
-            frame_esp = scheduler_exit_current(frame_esp);
-            continue;
+        if (current->state != PROCESS_ZOMBIE) {
+            return frame_esp;
         }
-        if (current->pending_signals & (1u << SIGINT)) {
-            current->pending_signals &= ~(1u << SIGINT);
-            current->killed_by_signal = SIGINT;
-            process_mark_exit(current, 0);
-            frame_esp = scheduler_exit_current(frame_esp);
-            continue;
-        }
-        if (current->pending_signals & (1u << SIGCHLD)) {
-            current->pending_signals &= ~(1u << SIGCHLD);
-            continue;
-        }
-        break;
     }
-    return frame_esp;
 }

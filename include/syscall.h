@@ -60,6 +60,9 @@ struct process *process_spawn_kernel(const char *path);
 #define SYS_CHMOD   42
 #define SYS_GETGID  43
 #define SYS_SETGID  44
+#define SYS_SIGPROCMASK 45
+#define SYS_SIGNAL  46
+#define SYS_SIGRETURN 47
 #define SYS_AIO_READ_START  48
 #define SYS_AIO_READ_RESULT 49
 #define SYS_AIO_READ_CANCEL 50
@@ -101,6 +104,14 @@ struct pollfd {
 #define SIGTERM  15
 #define SIGCHLD  17
 #define NSIG     32
+
+/* One bit per signal, indexed by the number (bit zero is unused). */
+#define SIG_BLOCK   0
+#define SIG_UNBLOCK 1
+#define SIG_SETMASK 2
+#define SIG_MASKABLE ((1u << SIGINT) | (1u << SIGTERM) | (1u << SIGCHLD))
+#define SIGNAL_DEFAULT 0u
+#define SIGNAL_IGNORE  1u
 
 #define SYS_O_RDONLY 0x0001
 #define SYS_O_WRONLY 0x0002

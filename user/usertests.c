@@ -726,6 +726,152 @@ static int test_poll_console(void) {
     return failures;
 }
 
+static volatile int caught;
+static volatile int last_signal;
+static volatile int signal_error;
+static volatile int queue_again;
+static volatile int in_handler;
+
+static void catch_signal(int signum) {
+    sigset_t mask = 0;
+    if (in_handler || sigprocmask(0, NULL, &mask) || !(mask & (1u << signum))) {
+        signal_error = 1;
+    }
+    in_handler = 1;
+    caught++;
+    last_signal = signum;
+    if (queue_again) {
+        queue_again = 0;
+        if (kill(getpid(), SIGINT) || kill(getpid(), SIGINT) ||
+            sigpending_mask() != (1u << SIGINT)) {
+            signal_error = 1;
+        }
+    }
+    in_handler = 0;
+}
+
+/* The old image ignored SIGINT, caught SIGTERM, blocked it, and sent one. */
+static int after_signal_exec(void) {
+    sigset_t mask;
+    return !(sigprocmask(0, NULL, &mask) == 0 && mask == (1u << SIGTERM) &&
+             sigpending_mask() == mask && signal(SIGINT, SIG_DFL) == SIG_IGN &&
+             signal(SIGTERM, SIG_IGN) == SIG_DFL && sigpending_mask() == 0 &&
+             is_error(syscall3(SYS_SIGRETURN, 0, 0, 0), SYSCALL_EINVAL));
+}
+
+static int child_blocked(int pid) {
+    struct sys_procinfo info;
+    for (int n = 0; n < 100; n++) {
+        for (uint32_t i = 0; procinfo(i, &info) == 0; i++) {
+            if (info.pid == (uint32_t)pid && info.state == 3 /* blocked */) {
+                return 1;
+            }
+        }
+        (void)yield();
+    }
+    return 0;
+}
+
+static void test_signals(void) {
+    sigset_t term = 1u << SIGTERM;
+    sigset_t mask = term | (1u << SIGKILL);
+    uint32_t status = 1;
+    int fds[2];
+
+    check("signal argument checks",
+          signal(SIGKILL, SIG_IGN) == SIG_ERR &&
+          signal(SIGSEGV, catch_signal) == SIG_ERR &&
+          signal(SIGINT, (sighandler_t)&mask) == SIG_ERR &&
+          is_error(syscall3(SYS_SIGNAL, SIGINT, (uint32_t)catch_signal, 0), SYSCALL_EFAULT) &&
+          is_error(syscall3(SYS_SIGRETURN, 0, 0, 0), SYSCALL_EINVAL) &&
+          is_error(sigprocmask(3, &term, NULL), SYSCALL_EINVAL) &&
+          is_error(sigprocmask(SIG_BLOCK, (sigset_t *)1, NULL), SYSCALL_EFAULT) &&
+          is_error(sigprocmask(SIG_BLOCK, &term, (sigset_t *)1), SYSCALL_EFAULT));
+    check("mask excludes kill and supports aliased sets",
+          sigprocmask(SIG_SETMASK, &mask, &mask) == 0 && mask == 0 &&
+          sigprocmask(0, NULL, &mask) == 0 && mask == term);
+    check("masked signals coalesce",
+          signal(SIGTERM, catch_signal) == SIG_DFL &&
+          signal(SIGINT, catch_signal) == SIG_DFL &&
+          kill(getpid(), SIGTERM) == 0 && kill(getpid(), SIGTERM) == 0 &&
+          caught == 0 && sigpending_mask() == term);
+
+    if (pipe(fds)) {
+        check("signal test pipe", 0);
+        return;
+    }
+    int child = fork();
+    if (child == 0) {
+        char c = '?';
+        if (sigpending_mask() || sigprocmask(0, NULL, &mask) || mask != term) {
+            exit(1);
+        }
+        int rc = read(fds[0], &c, 1);
+        exit(!(is_error(rc, SYSCALL_EINTR) && c == '?' && caught == 1 &&
+               last_signal == SIGINT && sigpending_mask() == term &&
+               sigprocmask(SIG_UNBLOCK, &term, NULL) == 0 &&
+               caught == 2 && last_signal == SIGTERM && !signal_error));
+    }
+    int ok = child > 0 && child_blocked(child) && kill(child, SIGTERM) == 0 &&
+             child_blocked(child) && kill(child, SIGINT) == 0;
+    if (!ok && child > 0) {
+        (void)kill(child, SIGKILL);
+    }
+    check("masked child stays blocked and caught signal interrupts read",
+          child > 0 && waitpid(child, &status, 0) == child && status == 0 && ok);
+    (void)close(fds[0]);
+    (void)close(fds[1]);
+
+    child = fork();
+    if (child == 0) {
+        char *args[] = {"usertests", "signal-exec", NULL};
+        if (signal(SIGINT, SIG_IGN) != catch_signal || kill(getpid(), SIGTERM)) {
+            exit(1);
+        }
+        (void)exec("/usertests", args);
+        exit(1);
+    }
+    check("exec resets caught signals and retains mask pending and ignore",
+          child > 0 && waitpid(child, &status, 0) == child && status == 0);
+
+    queue_again = 1;
+    check("handler return restores masks and delivers deferred signal once",
+          sigprocmask(SIG_UNBLOCK, &term, &mask) == 0 && mask == term &&
+          sigprocmask(0, NULL, &mask) == 0 && !mask && !sigpending_mask() &&
+          caught == 2 && last_signal == SIGINT && !signal_error);
+    check("ignore discards pending and subsequent signals",
+          sigprocmask(SIG_BLOCK, &term, NULL) == 0 && kill(getpid(), SIGTERM) == 0 &&
+          sigpending_mask() == term && signal(SIGTERM, SIG_IGN) == catch_signal &&
+          sigprocmask(SIG_UNBLOCK, &term, NULL) == 0 && kill(getpid(), SIGTERM) == 0 &&
+          !sigpending_mask() && caught == 2 && signal(SIGTERM, SIG_DFL) == SIG_IGN &&
+          signal(SIGINT, SIG_DFL) == catch_signal);
+
+    check("install child handler", signal(SIGCHLD, catch_signal) == SIG_DFL);
+    child = fork();
+    if (child == 0) {
+        mask = UINT32_MAX;
+        (void)sigprocmask(SIG_SETMASK, &mask, NULL);
+        (void)kill(getpid(), SIGKILL);
+        exit(1);
+    }
+    check("kill bypasses mask and child handler preserves wait status",
+          child > 0 && waitpid(child, &status, 0) == child && WTERMSIG(status) == SIGKILL &&
+          caught == 3 && last_signal == SIGCHLD && !signal_error &&
+          signal(SIGCHLD, SIG_DFL) == catch_signal);
+}
+
+static int test_signal_console(void) {
+    if (signal(SIGINT, catch_signal) != SIG_DFL) {
+        return 1;
+    }
+    printf("waiting for interrupt\n");
+    while (!caught) {
+        /* Exercise delivery on the timer path without making system calls. */
+    }
+    check("caught Ctrl-C", caught == 1 && last_signal == SIGINT && !signal_error);
+    return failures;
+}
+
 static void test_processes(void) {
     struct sys_sysinfo start;
     struct sys_sysinfo end;
@@ -1017,6 +1163,12 @@ int main(int argc, char **argv) {
     if (argc == 2 && strcmp(argv[1], "overwrite-error") == 0) {
         return test_overwrite_error();
     }
+    if (argc == 2 && strcmp(argv[1], "signal-exec") == 0) {
+        return after_signal_exec();
+    }
+    if (argc == 2 && strcmp(argv[1], "signal-console") == 0) {
+        return test_signal_console();
+    }
     if (argc == 2 && strcmp(argv[1], "poll-console") == 0) {
         return test_poll_console();
     }
@@ -1038,6 +1190,7 @@ int main(int argc, char **argv) {
     test_poll_descriptors();
     test_poll_pipe();
     test_poll_wait();
+    test_signals();
     test_processes();
     test_fork_limit();
     test_memory();
