@@ -32,8 +32,10 @@ programs and the kernel, and that is what we would like examined.
 
 ## Out of scope
 
-- There are no users or permissions. Any program may read, change, or delete any
-  file, signal any unprotected process, and reboot the machine.
+- User authentication, groups and terminal isolation. The initial shell has
+  UID 0. Numeric UIDs and file modes are teaching features. File permissions
+  are checked when opening a file, and inherited descriptors retain their
+  rights when a process drops its UID.
 - Code built only with an `ENABLE_*_SELFTEST` define, and test scripts.
 - Physical attacks, malicious hardware, side channels, SMP, bugs in QEMU.
 - Losing recent writes on sudden power loss. There is no journal.
