@@ -43,6 +43,14 @@ int getuid(void) {
     return syscall3(SYS_GETUID, 0, 0, 0);
 }
 
+int getgid(void) {
+    return syscall3(SYS_GETGID, 0, 0, 0);
+}
+
+int setgid(uint32_t gid) {
+    return syscall3(SYS_SETGID, gid, 0, 0);
+}
+
 int setuid(uint32_t uid) {
     return syscall3(SYS_SETUID, uid, 0, 0);
 }

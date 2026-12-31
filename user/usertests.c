@@ -274,6 +274,9 @@ static void test_credentials(void) {
 
     check("uid range", getuid() == 0 &&
           is_error(setuid(FILE_UID_MAX + 1), SYSCALL_EINVAL) && getuid() == 0);
+    check("group range", getgid() == 0 &&
+          is_error(setgid(FILE_GID_MAX + 1), SYSCALL_EINVAL) &&
+          is_error(setgid(UINT32_MAX), SYSCALL_EINVAL) && getgid() == 0);
     check("chmod validates mode", is_error(chmod("/ut.perm", 01000),
                                            SYSCALL_EINVAL));
     check("root private file", fd >= 0 && write(fd, "old", 3) == 3 &&
@@ -281,7 +284,11 @@ static void test_credentials(void) {
           FILE_UID(info.flags) == 0 && FILE_MODE(info.flags) == 0600);
     int child = fork();
     if (child == 0) {
-        if (setuid(51) || getuid() != 51 || setuid(51) ||
+        if (setgid(FILE_GID_MAX) || getgid() != (int)FILE_GID_MAX ||
+            setuid(51) || getuid() != 51 || setuid(51) ||
+            !is_error(setgid(1), SYSCALL_EPERM) ||
+            !is_error(setgid(0), SYSCALL_EPERM) ||
+            getgid() != (int)FILE_GID_MAX ||
             !is_error(setuid(52), SYSCALL_EPERM) ||
             !is_error(setuid(0), SYSCALL_EPERM)) {
             exit(1);
@@ -308,7 +315,7 @@ static void test_credentials(void) {
           child > 0 && waitpid(child, &status, 0) == child && status == 0);
     (void)close(fd);
     check("denied truncation preserves data, inherited fd still writes",
-          getuid() == 0 && holds_text("/ut.perm", "old!"));
+          getuid() == 0 && getgid() == 0 && holds_text("/ut.perm", "old!"));
     check("remove private file", unlink("/ut.perm") == 0);
 }
 

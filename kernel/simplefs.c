@@ -548,40 +548,44 @@ int simplefs_mount(struct block_device *dev) {
     return VFS_SUCCESS;
 }
 
-static uint32_t simplefs_file_flags(uint32_t uid, uint32_t mode) {
-    return FILE_MODE_TAG | (uid << 9) | mode;
+static uint32_t simplefs_file_flags(uint32_t uid, uint32_t gid,
+                                    uint32_t mode) {
+    return FILE_MODE_TAG | (gid << 25) | (uid << 9) | mode;
 }
 
-/* Keep the group bits on disk, but only owner and other apply without groups. */
-static int simplefs_allows(uint32_t flags, uint32_t uid, uint32_t requested) {
+/* Choose exactly one mode class. Membership never adds to owner rights. */
+static int simplefs_allows(uint32_t flags, uint32_t uid, uint32_t gid,
+                           uint32_t requested) {
     uint32_t mode = FILE_MODE(flags);
 
     if (uid == FILE_UID(flags)) {
         mode >>= 6;
+    } else if (gid != 0 && gid == FILE_GID(flags)) {
+        mode >>= 3;
     }
     return uid == 0 || (mode & requested) == requested;
 }
 
-int simplefs_check_exec(const char *path, uint32_t uid) {
+int simplefs_check_exec(const char *path, uint32_t uid, uint32_t gid) {
     struct simplefs_file_info info;
     int status;
 
-    if (uid > FILE_UID_MAX) {
+    if (uid > FILE_UID_MAX || gid > FILE_GID_MAX) {
         return VFS_EINVAL;
     }
     status = simplefs_stat(path, &info);
     if (status != VFS_SUCCESS) {
         return status;
     }
-    return simplefs_allows(info.flags, uid, 1) ? VFS_SUCCESS : VFS_EPERM;
+    return simplefs_allows(info.flags, uid, gid, 1) ? VFS_SUCCESS : VFS_EPERM;
 }
 
 int simplefs_open(const char *path, uint32_t flags, struct simplefs_file_info *out) {
-    return simplefs_open_as(path, flags, 0, out);
+    return simplefs_open_as(path, flags, 0, 0, out);
 }
 
 int simplefs_open_as(const char *path, uint32_t flags, uint32_t uid,
-                     struct simplefs_file_info *out) {
+                     uint32_t gid, struct simplefs_file_info *out) {
     char name[SIMPLEFS_NAME_MAX];
     struct simplefs_dir_entry entry;
     uint32_t index;
@@ -596,7 +600,7 @@ int simplefs_open_as(const char *path, uint32_t flags, uint32_t uid,
         return status;
     }
 
-    if (uid > FILE_UID_MAX) {
+    if (uid > FILE_UID_MAX || gid > FILE_GID_MAX) {
         return VFS_EINVAL;
     }
     uint32_t requested = (flags & VFS_O_RDONLY ? 4u : 0u) |
@@ -614,7 +618,7 @@ int simplefs_open_as(const char *path, uint32_t flags, uint32_t uid,
 
         memset(&entry, 0, sizeof(entry));
         entry.used = 1;
-        entry.flags = simplefs_file_flags(uid, 0644);
+        entry.flags = simplefs_file_flags(uid, gid, 0644);
         simplefs_copy_name(entry.name, name);
 
         status = simplefs_write_entry(index, &entry);
@@ -623,7 +627,7 @@ int simplefs_open_as(const char *path, uint32_t flags, uint32_t uid,
         }
     } else if (status != VFS_SUCCESS) {
         return status;
-    } else if (!simplefs_allows(entry.flags, uid, requested)) {
+    } else if (!simplefs_allows(entry.flags, uid, gid, requested)) {
         return VFS_EPERM;
     } else if (flags & VFS_O_TRUNC) {
         uint32_t old_start = entry.start_sector;
@@ -827,7 +831,7 @@ int simplefs_stat(const char *path, struct simplefs_file_info *out) {
 }
 
 int simplefs_copyfile(const char *source, const char *target) {
-    return simplefs_copyfile_as(source, target, 0);
+    return simplefs_copyfile_as(source, target, 0, 0);
 }
 
 /*
@@ -835,7 +839,8 @@ int simplefs_copyfile(const char *source, const char *target) {
  * no temporary filename to race with another process or to clean up on error.
  * Like the rest of SimpleFS, this assumes serialized access, not crash recovery.
  */
-int simplefs_copyfile_as(const char *source, const char *target, uint32_t uid) {
+int simplefs_copyfile_as(const char *source, const char *target,
+                         uint32_t uid, uint32_t gid) {
     char source_name[SIMPLEFS_NAME_MAX];
     char target_name[SIMPLEFS_NAME_MAX];
     struct simplefs_dir_entry src;
@@ -848,7 +853,7 @@ int simplefs_copyfile_as(const char *source, const char *target, uint32_t uid) {
     if (!simplefs_mounted) {
         return VFS_EIO;
     }
-    if (uid > FILE_UID_MAX ||
+    if (uid > FILE_UID_MAX || gid > FILE_GID_MAX ||
         simplefs_normalize_path(source, source_name) != VFS_SUCCESS ||
         simplefs_normalize_path(target, target_name) != VFS_SUCCESS ||
         strcmp(source_name, target_name) == 0) {
@@ -858,7 +863,7 @@ int simplefs_copyfile_as(const char *source, const char *target, uint32_t uid) {
     if (status != VFS_SUCCESS) {
         return status;
     }
-    if (!simplefs_allows(src.flags, uid, 4)) {
+    if (!simplefs_allows(src.flags, uid, gid, 4)) {
         return VFS_EPERM;
     }
     status = simplefs_find_entry(target_name, &index, &dst);
@@ -866,9 +871,10 @@ int simplefs_copyfile_as(const char *source, const char *target, uint32_t uid) {
         status = simplefs_find_free_entry(&index);
         memset(&dst, 0, sizeof(dst));
         dst.used = 1;
-        dst.flags = simplefs_file_flags(uid, 0644);
+        dst.flags = simplefs_file_flags(uid, gid, 0644);
         simplefs_copy_name(dst.name, target_name);
-    } else if (status == VFS_SUCCESS && !simplefs_allows(dst.flags, uid, 2)) {
+    } else if (status == VFS_SUCCESS &&
+               !simplefs_allows(dst.flags, uid, gid, 2)) {
         return VFS_EPERM;
     }
     if (status != VFS_SUCCESS) {
@@ -929,7 +935,8 @@ int simplefs_chmod(const char *path, uint32_t mode, uint32_t uid) {
     if (status != VFS_SUCCESS) {
         return status;
     }
-    entry.flags = simplefs_file_flags(FILE_UID(entry.flags), mode);
+    entry.flags = simplefs_file_flags(FILE_UID(entry.flags),
+                                     FILE_GID(entry.flags), mode);
     return simplefs_write_entry(index, &entry);
 }
 

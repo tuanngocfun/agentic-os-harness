@@ -385,7 +385,8 @@ static uint32_t syscall_exec(uint32_t path_ptr,
         status = exec_copy_vector(vectors, envp_ptr, 1);
     }
     if (status == SYSCALL_SUCCESS) {
-        status = syscall_from_vfs_status(vfs_check_exec(kernel_path, current->uid));
+        status = syscall_from_vfs_status(
+            vfs_check_exec(kernel_path, current->uid, current->gid));
     }
     if (status == SYSCALL_SUCCESS) {
         status = exec_load_image(kernel_path, vectors, &image);
@@ -452,7 +453,7 @@ static uint32_t syscall_open(uint32_t path_ptr, uint32_t flags, uint32_t caller_
     if (status < 0) {
         return syscall_from_vfs_status(status);
     }
-    status = vfs_open_as(path, vfs_flags, current->uid);
+    status = vfs_open_as(path, vfs_flags, current->uid, current->gid);
     if (status < 0) {
         return syscall_from_vfs_status(status);
     }
@@ -669,7 +670,7 @@ static uint32_t syscall_readdir(uint32_t index, uint32_t entry_ptr) {
 }
 
 static uint32_t syscall_copyfile(uint32_t source_ptr, uint32_t target_ptr,
-                                 uint32_t uid) {
+                                 uint32_t uid, uint32_t gid) {
     char source[VFS_MAX_PATH];
     char target[VFS_MAX_PATH];
 
@@ -677,7 +678,7 @@ static uint32_t syscall_copyfile(uint32_t source_ptr, uint32_t target_ptr,
         syscall_copy_user_string(target, target_ptr, sizeof(target)) != VFS_SUCCESS) {
         return SYSCALL_EFAULT;
     }
-    return syscall_from_vfs_status(vfs_copyfile_as(source, target, uid));
+    return syscall_from_vfs_status(vfs_copyfile_as(source, target, uid, gid));
 }
 
 static uint32_t syscall_unlink(uint32_t path_ptr, uint32_t uid) {
@@ -861,11 +862,22 @@ static uint32_t syscall_userland(uint32_t syscall_num, uint32_t arg1,
         case SYS_UNLINK:
             return syscall_unlink(arg1, current->uid);
         case SYS_COPYFILE:
-            return syscall_copyfile(arg1, arg2, current->uid);
+            return syscall_copyfile(arg1, arg2, current->uid, current->gid);
         case SYS_POLL:
             return syscall_poll(current, arg1, arg2, (int32_t)arg3, control);
         case SYS_CHMOD:
             return syscall_chmod(arg1, arg2, current->uid);
+        case SYS_GETGID:
+            return current->gid;
+        case SYS_SETGID:
+            if (arg1 > FILE_GID_MAX) {
+                return SYSCALL_EINVAL;
+            }
+            if (current->uid != 0) {
+                return SYSCALL_EPERM;
+            }
+            current->gid = arg1;
+            return SYSCALL_SUCCESS;
         case SYS_GETUID:
             return current->uid;
         case SYS_SETUID:
@@ -1662,6 +1674,8 @@ static uint32_t syscall_handle(uint32_t syscall_num,
         case SYS_CHMOD:
         case SYS_GETUID:
         case SYS_SETUID:
+        case SYS_GETGID:
+        case SYS_SETGID:
         case SYS_SLEEP:
         case SYS_YIELD:
         case SYS_PROCINFO:
