@@ -51,7 +51,24 @@ struct process *process_spawn_kernel(const char *path);
 #define SYS_TCSETPGRP 34
 #define SYS_SYNC    35
 #define SYS_COPYFILE 36
-#define SYS_MAX     36
+#define SYS_POLL    37
+#define SYS_TRY_READ 38
+#define SYS_TRY_WRITE 39
+#define SYS_MAX     39
+
+/* A poll result counts array entries with nonzero revents. */
+#define POLL_MAX_FDS 16u
+#define POLLIN       0x001
+#define POLLOUT      0x004
+#define POLLERR      0x008
+#define POLLHUP      0x010
+#define POLLNVAL     0x020
+
+struct pollfd {
+    int fd;
+    int16_t events;
+    int16_t revents;
+};
 
 /* waitpid options */
 #define WNOHANG     0x0001u

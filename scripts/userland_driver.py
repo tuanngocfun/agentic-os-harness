@@ -212,6 +212,17 @@ def scenario_main(machine):
     expect("wc refuses files it would ignore",
            "usage" in machine.run("wc kept.txt readme.txt"))
 
+    machine.send(b"usertests poll-console\r")
+    machine.read_until(b"waiting for line\r\n", 10)
+    machine.send(b"line\r")
+    text = machine.read_until(b"waiting for EOF\r\n", 10)
+    expect("poll wakes for input without consuming it",
+           "ok   poll console line\n" in text, text)
+    machine.send(b"\x04")
+    text = machine.read_until(PROMPT, 10)
+    expect("poll reports terminal EOF once",
+           "ok   poll console EOF\n" in text, text)
+
     text = machine.run("usertests", 90)
     expect("usertests", "usertests: all passed" in text and "FAIL" not in text,
            "\n".join(line for line in text.splitlines()

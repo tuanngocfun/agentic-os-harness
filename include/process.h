@@ -3,6 +3,7 @@
 
 #include <stdint.h>
 #include "interrupt_frame.h"
+#include "syscall.h"
 
 #define MAX_PROCESSES 16
 #define KERNEL_STACK_SIZE 4096
@@ -27,7 +28,8 @@ enum block_reason {
     BLOCK_PIPE_READ,
     BLOCK_PIPE_WRITE,
     BLOCK_CONSOLE_READ,
-    BLOCK_SLEEP
+    BLOCK_SLEEP,
+    BLOCK_POLL
 };
 
 enum process_fd_kind {
@@ -85,7 +87,9 @@ struct process {
     int32_t blocked_fd;
     uint32_t blocked_buffer;
     uint32_t blocked_count;
-    uint32_t wake_tick;         // Timer tick that ends a BLOCK_SLEEP
+    uint32_t wake_tick;         // Deadline for sleep or finite poll
+    int poll_timed;
+    struct pollfd poll_fds[POLL_MAX_FDS];
 
     // Identity and terminal control
     char name[PROCESS_NAME_MAX];
@@ -159,6 +163,7 @@ void process_begin_console_wait(struct process *proc, uint32_t buffer,
 void process_wake_console_reader(void);
 void process_begin_sleep(struct process *proc, uint32_t wake_tick);
 void process_wake_sleepers(uint32_t now);
+uint32_t process_poll_scan(struct process *proc, uint32_t count);
 
 /* Table slot `index`, or NULL past the end. Slots may be PROCESS_DEAD. */
 struct process *process_at(uint32_t index);

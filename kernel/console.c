@@ -109,6 +109,10 @@ int console_active(void) {
     return active;
 }
 
+int console_readable(void) {
+    return queue_count != 0 || eof_pending;
+}
+
 void console_input(char c) {
     if (!active) {
         return;

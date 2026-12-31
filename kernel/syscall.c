@@ -503,6 +503,9 @@ static uint32_t syscall_console_read(struct process *current,
     if (result != CONSOLE_WOULD_BLOCK) {
         return (uint32_t)result;
     }
+    if (!control) {
+        return SYSCALL_EAGAIN;
+    }
     process_begin_console_wait(current, buffer_ptr, count);
     return syscall_block(current, control);
 }
@@ -546,14 +549,7 @@ static uint32_t syscall_read(uint32_t fd, uint32_t buffer_ptr,
     }
     process_begin_pipe_wait(current, BLOCK_PIPE_READ, (int)fd,
                             buffer_ptr, count);
-    uint32_t resume_esp = scheduler_block_current((uint32_t)control->frame);
-    if (resume_esp == (uint32_t)control->frame) {
-        current->block_reason = BLOCK_NONE;
-        return SYSCALL_EAGAIN;
-    }
-    control->switch_requested = 1;
-    control->resume_esp = resume_esp;
-    return SYSCALL_SUCCESS;
+    return syscall_block(current, control);
 }
 
 static uint32_t syscall_write(uint32_t fd, uint32_t buffer_ptr,
@@ -602,14 +598,7 @@ static uint32_t syscall_write(uint32_t fd, uint32_t buffer_ptr,
     }
     process_begin_pipe_wait(current, BLOCK_PIPE_WRITE, (int)fd,
                             buffer_ptr, count);
-    uint32_t resume_esp = scheduler_block_current((uint32_t)control->frame);
-    if (resume_esp == (uint32_t)control->frame) {
-        current->block_reason = BLOCK_NONE;
-        return SYSCALL_EAGAIN;
-    }
-    control->switch_requested = 1;
-    control->resume_esp = resume_esp;
-    return SYSCALL_SUCCESS;
+    return syscall_block(current, control);
 }
 
 static uint32_t syscall_close(uint32_t fd, uint32_t caller_cs) {
@@ -784,6 +773,42 @@ static uint32_t syscall_tcsetpgrp(struct process *current, uint32_t pgid) {
     return SYSCALL_SUCCESS;
 }
 
+static uint32_t syscall_poll(struct process *current, uint32_t user_fds,
+                             uint32_t count, int32_t timeout_ms,
+                             struct syscall_dispatch_control *control) {
+    uint32_t size;
+    uint32_t ready;
+
+    if (count > POLL_MAX_FDS) {
+        return SYSCALL_EINVAL;
+    }
+    size = count * sizeof(struct pollfd);
+    if (size && (copy_from_user(current->poll_fds, user_fds, size) !=
+                     UACCESS_SUCCESS ||
+                 !is_user_pointer_writable(user_fds, size))) {
+        return SYSCALL_EFAULT;
+    }
+    ready = process_poll_scan(current, count);
+    if (ready || timeout_ms == 0) {
+        if (size && copy_to_user(user_fds, current->poll_fds, size) !=
+                        UACCESS_SUCCESS) {
+            return SYSCALL_EFAULT;
+        }
+        return ready;
+    }
+
+    current->block_reason = BLOCK_POLL;
+    current->blocked_buffer = user_fds;
+    current->blocked_count = count;
+    current->poll_timed = timeout_ms > 0;
+    if (current->poll_timed) {
+        /* The current tick may be almost over. Wait the requested number
+         * of whole ticks after it. Even INT32_MAX ms fits a signed delta. */
+        current->wake_tick = timer_get_ticks() + 1 + ((uint32_t)timeout_ms + 9) / 10;
+    }
+    return syscall_block(current, control);
+}
+
 static uint32_t syscall_sleep(struct process *current, uint32_t milliseconds,
                               struct syscall_dispatch_control *control) {
     uint32_t ticks = milliseconds / 10 + (milliseconds % 10 != 0);
@@ -822,6 +847,8 @@ static uint32_t syscall_userland(uint32_t syscall_num, uint32_t arg1,
             return syscall_unlink(arg1);
         case SYS_COPYFILE:
             return syscall_copyfile(arg1, arg2);
+        case SYS_POLL:
+            return syscall_poll(current, arg1, arg2, (int32_t)arg3, control);
         case SYS_SLEEP:
             return syscall_sleep(current, arg1, control);
         case SYS_YIELD:
@@ -1255,6 +1282,14 @@ static uint32_t syscall_handle(uint32_t syscall_num,
         case SYS_WRITE:
             return syscall_write(arg1, arg2, arg3, caller_cs, control);
 
+        /* Without a dispatch frame these operations can never park a task.
+         * Return EAGAIN if another reader/writer won the race after poll. */
+        case SYS_TRY_READ:
+            return syscall_read(arg1, arg2, arg3, caller_cs, NULL);
+
+        case SYS_TRY_WRITE:
+            return syscall_write(arg1, arg2, arg3, caller_cs, NULL);
+
         case SYS_CLOSE:
             return syscall_close(arg1, caller_cs);
 
@@ -1590,6 +1625,7 @@ static uint32_t syscall_handle(uint32_t syscall_num,
         case SYS_READDIR:
         case SYS_UNLINK:
         case SYS_COPYFILE:
+        case SYS_POLL:
         case SYS_SLEEP:
         case SYS_YIELD:
         case SYS_PROCINFO:

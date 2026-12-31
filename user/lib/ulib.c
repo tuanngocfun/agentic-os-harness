@@ -85,6 +85,14 @@ int write(int fd, const void *buffer, uint32_t count) {
     return result;
 }
 
+int try_read(int fd, void *buffer, uint32_t count) {
+    return syscall3(SYS_TRY_READ, (uint32_t)fd, (uint32_t)buffer, count);
+}
+
+int try_write(int fd, const void *buffer, uint32_t count) {
+    return syscall3(SYS_TRY_WRITE, (uint32_t)fd, (uint32_t)buffer, count);
+}
+
 int write_all(int fd, const void *buffer, uint32_t count) {
     const char *bytes = buffer;
     uint32_t done = 0;
@@ -112,6 +120,74 @@ int dup2(int old_fd, int new_fd) {
 
 int pipe(int fds[2]) {
     return syscall3(SYS_PIPE, (uint32_t)&fds[0], (uint32_t)&fds[1], 0);
+}
+
+int poll(struct pollfd *fds, uint32_t nfds, int timeout_ms) {
+    return syscall3(SYS_POLL, (uint32_t)fds, nfds, (uint32_t)timeout_ms);
+}
+
+int select(int nfds, fd_set *readfds, fd_set *writefds, fd_set *exceptfds,
+           const struct timeval *timeout) {
+    struct pollfd entries[FD_SETSIZE];
+    fd_set readable = {0}, writable = {0};
+    uint32_t count = 0;
+    int milliseconds = -1;
+    int ready = 0;
+
+    if ((uint32_t)nfds > FD_SETSIZE || (exceptfds && exceptfds->bits)) {
+        return (int)SYSCALL_EINVAL;
+    }
+    if (timeout) {
+        if (timeout->tv_sec < 0 || timeout->tv_sec > INT32_MAX / 1000 ||
+            timeout->tv_usec < 0 || timeout->tv_usec >= 1000000) {
+            return (int)SYSCALL_EINVAL;
+        }
+        uint32_t ms = (uint32_t)timeout->tv_sec * 1000 +
+                      ((uint32_t)timeout->tv_usec + 999) / 1000;
+        if (ms > INT32_MAX) {
+            return (int)SYSCALL_EINVAL;
+        }
+        milliseconds = (int)ms;
+    }
+    for (int fd = 0; fd < nfds; fd++) {
+        int events = 0;
+        if (readfds && FD_ISSET(fd, readfds)) {
+            events |= POLLIN;
+        }
+        if (writefds && FD_ISSET(fd, writefds)) {
+            events |= POLLOUT;
+        }
+        if (events) {
+            entries[count++] = (struct pollfd){fd, events, 0};
+        }
+    }
+    int result = poll(entries, count, milliseconds);
+    if (result < 0) {
+        return result;
+    }
+    for (uint32_t i = 0; i < count; i++) {
+        const struct pollfd *p = &entries[i];
+        if (p->revents & POLLNVAL) {
+            return (int)SYSCALL_EBADF;
+        }
+        /* EOF and errors can also be collected without blocking. Count
+         * each set bit, including a descriptor ready in both sets. */
+        if ((p->events & POLLIN) && (p->revents & (POLLIN | POLLHUP | POLLERR))) {
+            FD_SET(p->fd, &readable);
+            ready++;
+        }
+        if ((p->events & POLLOUT) && (p->revents & (POLLOUT | POLLERR | POLLHUP))) {
+            FD_SET(p->fd, &writable);
+            ready++;
+        }
+    }
+    if (readfds) {
+        *readfds = readable;
+    }
+    if (writefds) {
+        *writefds = writable;
+    }
+    return ready;
 }
 
 int unlink(const char *path) {

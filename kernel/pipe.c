@@ -1,5 +1,6 @@
 #include "pipe.h"
 #include "process.h"
+#include "syscall.h"
 #include "string.h"
 #include <stdint.h>
 
@@ -47,6 +48,26 @@ int pipe_create(int *read_handle, int *write_handle) {
         }
     }
     return PIPE_EBADF;
+}
+
+int pipe_poll(int handle, int events) {
+    int index = pipe_handle_index(handle);
+    const struct pipe *pipe;
+
+    if (index < 0) {
+        return POLLNVAL;
+    }
+    pipe = &pipes[index];
+    if (pipe_handle_is_read(handle)) {
+        /* Buffered data may outlive the last writer. */
+        return (pipe->count ? (events & POLLIN) : 0) |
+               (pipe->writers ? 0 : POLLHUP);
+    }
+    if (!pipe->readers) {
+        return POLLERR;
+    }
+    /* Readiness promises space for one byte, not every atomic write. */
+    return pipe->count < PIPE_CAPACITY ? (events & POLLOUT) : 0;
 }
 
 int pipe_read(int handle, void *buffer, uint32_t count) {

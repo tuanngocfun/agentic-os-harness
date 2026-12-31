@@ -99,4 +99,10 @@ echo "[PASS] pipe creation returns correct read/write handles"
 echo "[PASS] pipe IO transfers data correctly from child writer to parent reader"
 echo "[PASS] pipe EOF is correctly detected when write ends are closed"
 echo ""
+"${HOST_CC:-gcc}" -std=gnu11 -g -Wall -Wextra -Werror -Iinclude \
+  -fsanitize=address,undefined -fno-sanitize-recover=all -no-pie \
+  scripts/pipe_host.c kernel/pipe.c -o "$BUILD_DIR/pipe_host" ||
+  fail "cannot build pipe unit tests"
+"$BUILD_DIR/pipe_host" || fail "pipe unit tests failed"
+
 echo "=== IPC TEST PASSED ==="

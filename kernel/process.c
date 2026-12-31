@@ -846,18 +846,87 @@ void process_begin_sleep(struct process *proc, uint32_t wake_tick) {
     proc->wake_tick = wake_tick;
 }
 
+static int poll_events(const struct process *proc, int fd, int events) {
+    enum process_fd_kind kind;
+    int handle;
+
+    if (fd < 0) {
+        return 0;
+    }
+    if (process_fd_get(proc, fd, &kind, &handle) != VFS_SUCCESS) {
+        return POLLNVAL;
+    }
+    if (kind == PROCESS_FD_VFS) {
+        /* Both data and EOF are immediate. Readiness does not grant access. */
+        return events & (POLLIN | POLLOUT);
+    }
+    if (kind == PROCESS_FD_CONSOLE) {
+        int result = events & POLLOUT;
+        uint32_t foreground = console_get_foreground();
+
+        if (events & POLLIN) {
+            if (foreground && proc->pgid != foreground) {
+                result |= POLLERR;
+            } else if (console_readable()) {
+                result |= POLLIN;
+            }
+        }
+        return result;
+    }
+    return pipe_poll(handle, events);
+}
+
+/* Only kernel memory is accessible when checking another task at a tick. */
+uint32_t process_poll_scan(struct process *proc, uint32_t count) {
+    uint32_t ready = 0;
+
+    for (uint32_t i = 0; i < count; i++) {
+        struct pollfd *p = &proc->poll_fds[i];
+        p->revents = poll_events(proc, p->fd, p->events);
+        ready += p->revents != 0;
+    }
+    return ready;
+}
+
 void process_wake_sleepers(uint32_t now) {
     for (int i = 0; i < MAX_PROCESSES; i++) {
         struct process *proc = &process_table[i];
 
+        if (proc->state != PROCESS_BLOCKED) {
+            continue;
+        }
         /* Signed distance keeps this right when the tick counter wraps. */
-        if (proc->state == PROCESS_BLOCKED &&
-            proc->block_reason == BLOCK_SLEEP &&
-            (int32_t)(now - proc->wake_tick) >= 0) {
+        int expired = (int32_t)(now - proc->wake_tick) >= 0;
+
+        if (proc->block_reason == BLOCK_SLEEP && expired) {
             proc->block_reason = BLOCK_NONE;
             scheduler_wake(proc);
+        } else if (proc->block_reason == BLOCK_POLL) {
+            /* Sample at 100 Hz. A blocked task stays asleep until ready. */
+            uint32_t ready = process_poll_scan(proc, proc->blocked_count);
+
+            if (ready || (proc->poll_timed && expired)) {
+                ((struct interrupt_frame *)proc->esp)->eax = ready;
+                scheduler_wake(proc);
+            }
         }
     }
+}
+
+/* Deliver the same snapshot that woke the task, after restoring its CR3. */
+static void process_complete_poll(struct process *proc) {
+    if (proc->block_reason != BLOCK_POLL) {
+        return;
+    }
+    if (proc->blocked_count &&
+        copy_to_user(proc->blocked_buffer, proc->poll_fds,
+                     proc->blocked_count * sizeof(struct pollfd)) !=
+            UACCESS_SUCCESS) {
+        ((struct interrupt_frame *)proc->esp)->eax = SYSCALL_EFAULT;
+    }
+    proc->block_reason = BLOCK_NONE;
+    proc->blocked_buffer = 0;
+    proc->blocked_count = 0;
 }
 
 /* The reader's address space is active here, so its buffer is reachable. */
@@ -914,6 +983,7 @@ void process_complete_context_switch(void) {
     if (current) {
         process_complete_pipe_io(current);
         process_complete_console_read(current);
+        process_complete_poll(current);
     }
 
     for (int i = 0; i < MAX_PROCESSES; i++) {
