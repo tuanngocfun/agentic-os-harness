@@ -444,6 +444,9 @@ int main(void) {
             printf("\n");
             return 0;
         }
+        /* A child may have exited while the prompt was waiting. Reclaim
+         * its slot before the next command needs to fork. */
+        reap_background();
         run_line(line);
     }
 }

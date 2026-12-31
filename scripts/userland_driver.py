@@ -228,6 +228,12 @@ def scenario_main(machine):
            "\n".join(line for line in text.splitlines()
                      if not line.startswith("ok ")))
 
+    for test in ("small writes are all or nothing", "select counts ready bits",
+                 "hangup cannot appear as a timeout on an infinite wait",
+                 "poll wakes for the second descriptor before the deadline",
+                 "dropped uid and same-user signal", "copies release space"):
+        expect(test, f"ok   {test}" in text.splitlines(), "missing guest result")
+
     for mode, signal_number in CRASHES:  # RT-USER-001
         text = machine.run(f"crash {mode}")
         expect(f"crash {mode} stays in one process",
@@ -433,6 +439,12 @@ def check_failed_launches(machine):
                  machine.run(f"kill -9 nope {pid}"),
                  f"kill: nope: invalid argument\n[{pid}] done\n")
     expect_equal("only the selected job is gone", processes(machine), before)
+    job = machine.run("sleep 1 &")
+    match = re.fullmatch(r"\[(\d+)\]\n", job)
+    expect("fill the last slot with a short job", match, job)
+    time.sleep(2)
+    expect_equal("the first command reuses a slot freed while at the prompt",
+                 machine.run("echo recovered"), f"[{match.group(1)}] done\nrecovered\n")
     expect_equal("a launch without a process slot leaks nothing",
                  machine.run("leaks"), clean)
     end_sleepers(machine)
