@@ -49,6 +49,8 @@ int lseek(int fd, int32_t offset, uint32_t whence);
 int dup2(int old_fd, int new_fd);
 int pipe(int fds[2]);
 int unlink(const char *path);
+/* Requires a closed destination and enough free space for the whole copy. */
+int copyfile(const char *source, const char *target);
 int readdir(uint32_t index, struct sys_dirent *entry);
 int stat(const char *path, struct syscall_file_stat *out);
 int sync(void);

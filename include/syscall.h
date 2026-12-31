@@ -50,7 +50,8 @@ struct process *process_spawn_kernel(const char *path);
 #define SYS_SETPGID 33
 #define SYS_TCSETPGRP 34
 #define SYS_SYNC    35
-#define SYS_MAX     35
+#define SYS_COPYFILE 36
+#define SYS_MAX     36
 
 /* waitpid options */
 #define WNOHANG     0x0001u

@@ -674,6 +674,17 @@ static uint32_t syscall_readdir(uint32_t index, uint32_t entry_ptr) {
         SYSCALL_SUCCESS : SYSCALL_EFAULT;
 }
 
+static uint32_t syscall_copyfile(uint32_t source_ptr, uint32_t target_ptr) {
+    char source[VFS_MAX_PATH];
+    char target[VFS_MAX_PATH];
+
+    if (syscall_copy_user_string(source, source_ptr, sizeof(source)) != VFS_SUCCESS ||
+        syscall_copy_user_string(target, target_ptr, sizeof(target)) != VFS_SUCCESS) {
+        return SYSCALL_EFAULT;
+    }
+    return syscall_from_vfs_status(vfs_copyfile(source, target));
+}
+
 static uint32_t syscall_unlink(uint32_t path_ptr) {
     char path[VFS_MAX_PATH];
 
@@ -809,6 +820,8 @@ static uint32_t syscall_userland(uint32_t syscall_num, uint32_t arg1,
             return syscall_readdir(arg1, arg2);
         case SYS_UNLINK:
             return syscall_unlink(arg1);
+        case SYS_COPYFILE:
+            return syscall_copyfile(arg1, arg2);
         case SYS_SLEEP:
             return syscall_sleep(current, arg1, control);
         case SYS_YIELD:
@@ -1576,6 +1589,7 @@ static uint32_t syscall_handle(uint32_t syscall_num,
         case SYS_LSEEK:
         case SYS_READDIR:
         case SYS_UNLINK:
+        case SYS_COPYFILE:
         case SYS_SLEEP:
         case SYS_YIELD:
         case SYS_PROCINFO:

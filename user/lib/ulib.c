@@ -118,6 +118,10 @@ int unlink(const char *path) {
     return syscall3(SYS_UNLINK, (uint32_t)path, 0, 0);
 }
 
+int copyfile(const char *source, const char *target) {
+    return syscall3(SYS_COPYFILE, (uint32_t)source, (uint32_t)target, 0);
+}
+
 int readdir(uint32_t index, struct sys_dirent *entry) {
     return syscall3(SYS_READDIR, index, (uint32_t)entry, 0);
 }

@@ -163,7 +163,13 @@ def scenario_main(machine):
     expect_equal("pipe", machine.run("cat notes.txt | wc"), "2 2 8\n")
     expect_equal("three-stage pipe",
                  machine.run("cat notes.txt | cat | wc"), "2 2 8\n")
-    machine.run("cp notes.txt kept.txt")
+    machine.run("echo stale > kept.txt")
+    expect_equal("cp replaces an existing file",
+                 machine.run("cp notes.txt kept.txt"), "")
+    expect_equal("copy has exactly the new data", machine.run("cat kept.txt"),
+                 "one\ntwo\n")
+    expect("cp refuses its own source",
+           "same file" in machine.run("cp kept.txt /kept.txt"))
     machine.run("rm notes.txt")
     listing = machine.run("ls")
     expect("cp and rm", "kept.txt" in listing and "notes.txt" not in listing,
@@ -430,13 +436,26 @@ def check_failed_launches(machine):
 
 
 def check_failed_copy(machine):
-    machine.run("cat" + " usertests" * 14 + " > part.tmp", 60)
-    machine.run("cat" + " part.tmp" * 10 + " > big.tmp", 60)
+    # Make a file just over half the remaining disk. The size of usertests
+    # changes whenever new system calls and their regression tests are added.
+    expect_equal("build the first copy fixture",
+                 machine.run("cat" + " usertests" * 14 + " > part.tmp", 60), "")
+    size = int(machine.run("wc part.tmp").split()[-1])
+    repeats = (free_values(machine)[1] * 1024 + 512) // (2 * size) + 1
+    expect_equal("build the large copy fixture",
+                 machine.run("cat" + " part.tmp" * repeats + " > big.tmp", 60),
+                 "")
     before = free_values(machine)
     text = machine.run("cp big.tmp copy.tmp", 60)
     expect("cp reports a full disk", "no space left" in text, text)
     expect("cp leaves no partial copy", "copy.tmp" not in machine.run("ls"))
     expect_equal("cp gives the space back", free_values(machine), before)
+    text = machine.run("cp big.tmp kept.txt", 60)
+    expect("cp reports a refused overwrite", "no space left" in text, text)
+    expect_equal("cp preserves an existing target on a full disk",
+                 machine.run("cat kept.txt"), "one\ntwo\n")
+    expect_equal("a refused overwrite leaks no space", free_values(machine),
+                 before)
     machine.run("rm part.tmp big.tmp")
 
 
@@ -454,7 +473,8 @@ def scenario_write_error(machine):
     before = free_values(machine)
     readme = machine.run("cat readme.txt")
     for command in ("echo x > new.txt", "echo x > readme.txt",
-                    "rm readme.txt", "echo x >> sh"):
+                    "rm readme.txt", "echo x >> sh",
+                    "cp sh readme.txt", "cp sh new.txt"):
         text = machine.run(command)
         expect(f"{command!r} reports the error", "input/output error" in text,
                text)

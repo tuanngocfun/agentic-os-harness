@@ -246,6 +246,7 @@ static int simplefs_read_entry(uint32_t index, struct simplefs_dir_entry *entry)
 
 static int simplefs_write_entry(uint32_t index, const struct simplefs_dir_entry *entry) {
     uint8_t sector[SECTOR_SIZE];
+    uint8_t before[SECTOR_SIZE];
     uint32_t entries_per_sector = SECTOR_SIZE / sizeof(struct simplefs_dir_entry);
     uint32_t sector_lba = simplefs_sb.dir_start + (index / entries_per_sector);
     uint32_t sector_offset = (index % entries_per_sector) * sizeof(struct simplefs_dir_entry);
@@ -258,9 +259,19 @@ static int simplefs_write_entry(uint32_t index, const struct simplefs_dir_entry 
         return VFS_EIO;
     }
 
+    memcpy(before, sector, sizeof(before));
     memcpy(sector + sector_offset, entry, sizeof(*entry));
 
     if (simplefs_dev->write_sector(simplefs_dev, sector_lba, sector) != BLKDEV_SUCCESS) {
+        /*
+         * Callers roll back reservations on error. Only let them be reused
+         * if we can prove the directory still names the original extents.
+         * Otherwise a remount must rebuild the bitmap from the disk.
+         */
+        if (simplefs_dev->read_sector(simplefs_dev, sector_lba, sector) != BLKDEV_SUCCESS ||
+            memcmp(before, sector, sizeof(before)) != 0) {
+            simplefs_mounted = 0;
+        }
         return VFS_EIO;
     }
 
@@ -772,6 +783,67 @@ int simplefs_stat(const char *path, struct simplefs_file_info *out) {
     out->allocated_sectors = entry.allocated_sectors;
     out->flags = entry.flags;
     return VFS_SUCCESS;
+}
+
+/*
+ * The old file keeps its sectors until all the new data is on disk. There is
+ * no temporary filename to race with another process or to clean up on error.
+ * Like the rest of SimpleFS, this assumes serialized access, not crash recovery.
+ */
+int simplefs_copyfile(const char *source, const char *target) {
+    char source_name[SIMPLEFS_NAME_MAX];
+    char target_name[SIMPLEFS_NAME_MAX];
+    struct simplefs_dir_entry src;
+    struct simplefs_dir_entry dst;
+    uint32_t index;
+    uint32_t start;
+    uint32_t count;
+    int status;
+
+    if (!simplefs_mounted) {
+        return VFS_EIO;
+    }
+    if (simplefs_normalize_path(source, source_name) != VFS_SUCCESS ||
+        simplefs_normalize_path(target, target_name) != VFS_SUCCESS ||
+        strcmp(source_name, target_name) == 0) {
+        return VFS_EINVAL;
+    }
+    status = simplefs_find_entry(source_name, NULL, &src);
+    if (status != VFS_SUCCESS) {
+        return status;
+    }
+    status = simplefs_find_entry(target_name, &index, &dst);
+    if (status == VFS_ENOENT) {
+        status = simplefs_find_free_entry(&index);
+        memset(&dst, 0, sizeof(dst));
+        dst.used = 1;
+        simplefs_copy_name(dst.name, target_name);
+    }
+    if (status != VFS_SUCCESS) {
+        return status;
+    }
+
+    count = simplefs_sectors_for_bytes(src.size_bytes);
+    status = simplefs_allocate_sectors(count, &start);
+    if (status != VFS_SUCCESS) {
+        return status;
+    }
+    status = simplefs_copy_file_data(&src, start);
+    if (status == VFS_SUCCESS) {
+        uint32_t old_start = dst.start_sector;
+        uint32_t old_count = dst.allocated_sectors;
+
+        dst.start_sector = start;
+        dst.size_bytes = src.size_bytes;
+        dst.allocated_sectors = count;
+        status = simplefs_write_entry(index, &dst);
+        if (status == VFS_SUCCESS) {
+            simplefs_mark_run_free(old_start, old_count);
+            return VFS_SUCCESS;
+        }
+    }
+    simplefs_mark_run_free(start, count);
+    return status;
 }
 
 int simplefs_unlink(const char *path) {

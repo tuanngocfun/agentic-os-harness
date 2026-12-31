@@ -49,6 +49,8 @@ int vfs_stat(const char *path, struct vfs_stat *out);
 int vfs_seek(int fd, int32_t offset, uint32_t whence);
 /* Refuses with VFS_EBUSY while any descriptor still refers to the file. */
 int vfs_unlink(const char *path);
+/* Replacing a file in use would redirect descriptors tracked by path. */
+int vfs_copyfile(const char *source, const char *target);
 /* Directory slot `index`; ENOENT marks the end, an empty name an unused slot. */
 int vfs_readdir(uint32_t index, char *name_out, struct vfs_stat *out);
 void vfs_usage(uint32_t *total_sectors, uint32_t *free_sectors);

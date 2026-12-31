@@ -25,6 +25,8 @@ int simplefs_open(const char *path, uint32_t flags, struct simplefs_file_info *o
 int simplefs_read(const char *path, uint32_t offset, void *buffer, uint32_t count);
 int simplefs_write(const char *path, uint32_t offset, const void *buffer, uint32_t count);
 int simplefs_unlink(const char *path);
+/* Copy into a fresh extent and publish it with one directory write. */
+int simplefs_copyfile(const char *source, const char *target);
 /* Directory slot `index`; an unused slot succeeds with an empty name. */
 int simplefs_entry_at(uint32_t index, char *name_out,
                       struct simplefs_file_info *out);

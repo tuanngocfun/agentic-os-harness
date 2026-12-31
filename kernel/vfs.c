@@ -294,8 +294,8 @@ int vfs_seek(int fd, int32_t offset, uint32_t whence) {
     return (int)target;
 }
 
-int vfs_unlink(const char *path) {
-    char path_copy[VFS_MAX_PATH];
+/* Removing or replacing a path would invalidate every open handle to it. */
+static int vfs_check_target(const char *path, char *path_copy) {
     int status;
 
     if (!vfs_mounted) {
@@ -305,14 +305,27 @@ int vfs_unlink(const char *path) {
     if (status != VFS_SUCCESS) {
         return status;
     }
-    /* Open files are tracked by path, so removing one would dangle them. */
     for (int i = 0; i < VFS_MAX_OPEN_FILES; i++) {
         if (vfs_open_files[i].used &&
             strcmp(vfs_open_files[i].path, path_copy) == 0) {
             return VFS_EBUSY;
         }
     }
-    return simplefs_unlink(path_copy);
+    return VFS_SUCCESS;
+}
+
+int vfs_unlink(const char *path) {
+    char path_copy[VFS_MAX_PATH];
+    int status = vfs_check_target(path, path_copy);
+
+    return status == VFS_SUCCESS ? simplefs_unlink(path_copy) : status;
+}
+
+int vfs_copyfile(const char *source, const char *target) {
+    char path_copy[VFS_MAX_PATH];
+    int status = vfs_check_target(target, path_copy);
+
+    return status == VFS_SUCCESS ? simplefs_copyfile(source, path_copy) : status;
 }
 
 int vfs_readdir(uint32_t index, char *name_out, struct vfs_stat *out) {

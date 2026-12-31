@@ -145,6 +145,39 @@ static int is_missing(const char *path) {
     return is_error(stat(path, &info), SYSCALL_ENOENT);
 }
 
+static void test_copyfile(void) {
+    struct sys_sysinfo before;
+    struct sys_sysinfo after;
+    int fd;
+
+    (void)sysinfo(&before);
+    fd = open("/ut.src", O_WRONLY | O_CREAT | O_TRUNC);
+    check("create copy source", fd >= 0 && write(fd, "one", 3) == 3);
+    check("copy from an open file", copyfile("/ut.src", "/ut.dst") == 0);
+    check("copy owns its data", write(fd, "two", 3) == 3 &&
+          holds_text("/ut.dst", "one"));
+    (void)close(fd);
+    fd = open("/ut.dst", O_RDONLY);
+    check("refuse to replace an open file",
+          fd >= 0 && is_error(copyfile("/ut.src", "/ut.dst"), SYSCALL_EBUSY));
+    (void)close(fd);
+    check("refuse to copy to self",
+          is_error(copyfile("/ut.dst", "/ut.dst"), SYSCALL_EINVAL));
+    check("missing source", is_error(copyfile("/ut.none", "/ut.dst"),
+                                     SYSCALL_ENOENT));
+    check("refused copies leave the target intact", holds_text("/ut.dst", "one"));
+    check("replace destination", copyfile("/ut.src", "/ut.dst") == 0 &&
+          holds_text("/ut.dst", "onetwo"));
+    fd = open("/ut.src", O_WRONLY | O_TRUNC);
+    (void)close(fd);
+    check("replace with empty file", copyfile("/ut.src", "/ut.dst") == 0 &&
+          holds_text("/ut.dst", ""));
+    (void)unlink("/ut.src");
+    (void)unlink("/ut.dst");
+    check("copies release space", sysinfo(&after) == 0 &&
+          after.disk_free_sectors == before.disk_free_sectors);
+}
+
 static void make_kept_file(void) {
     int fd = open("/ut.keep", O_WRONLY | O_CREAT | O_TRUNC);
 
@@ -446,6 +479,8 @@ static void test_bad_pointers(void) {
         ok &= refuses(SYS_WRITE, STDOUT, bad[i], 8);
         ok &= refuses(SYS_READ, STDIN, bad[i], 8);
         ok &= refuses(SYS_STAT, (uint32_t)"/init", bad[i], 0);
+        ok &= refuses(SYS_COPYFILE, bad[i], (uint32_t)"/ut.dst", 0);
+        ok &= refuses(SYS_COPYFILE, (uint32_t)"/init", bad[i], 0);
     }
     check("bad pointers are refused", ok);
     check("output into code is refused",
@@ -516,6 +551,7 @@ int main(void) {
     uint32_t before = free_frames();
 
     test_files();
+    test_copyfile();
     test_growth();
     test_disk_full();
     test_descriptors();
