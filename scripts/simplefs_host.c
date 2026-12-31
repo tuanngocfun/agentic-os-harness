@@ -18,6 +18,8 @@ static uint8_t pristine[sizeof(disk)];
 static uint32_t writes;
 static uint32_t flushes;
 static uint32_t fail_flush = NO_FAULT;
+/* During write-back tests, pristine holds only acknowledged flushes. */
+static int write_back;
 
 /* Record atomic sector commands for the bounded power-cut model below. */
 static struct {
@@ -41,9 +43,11 @@ static void record(uint32_t lba, const void *data) {
 }
 
 static int disk_flush(struct block_device *dev) {
-    (void)dev;
     if (flushes++ == fail_flush) {
         return BLKDEV_EIO;
+    }
+    if (write_back) {
+        memcpy(pristine, disk, dev->sector_count * SECTOR_SIZE);
     }
     record(NO_FAULT, NULL);
     return BLKDEV_SUCCESS;
@@ -122,9 +126,8 @@ static int mount_all(int count, char **paths) {
             return 1;
         }
         status = simplefs_mount(&device);
-        if (status != VFS_SUCCESS &&
-            memcmp(disk, pristine, sizeof(disk)) != 0) {
-            fprintf(stderr, "%s: rejected but modified\n", paths[i]);
+        if (writes != 0 || memcmp(disk, pristine, sizeof(disk))) {
+            fprintf(stderr, "%s: mount wrote to the disk\n", paths[i]);
             return 1;
         }
         puts(status == VFS_SUCCESS ? "ok" : "bad");
@@ -557,6 +560,87 @@ static int op_append(void) {
     return simplefs_write("/old", sizeof(old_data), new_data, 700);
 }
 
+/* Drop volatile writes before remounting. Mount itself issues a flush,
+ * so remounting the live disk alone would hide a missing commit barrier. */
+static int cold_mount(void) {
+    memcpy(disk, pristine, device.sector_count * SECTOR_SIZE);
+    return simplefs_mount(&device) == VFS_SUCCESS;
+}
+
+static void check_durable_returns(void) {
+    const char *name = "durable return";
+    struct simplefs_file_info info;
+    uint8_t data[701];
+
+    write_back = 1;
+    prepare_disk(6);
+    require(simplefs_open_as("/fresh", VFS_O_CREAT, 42, 7, NULL) == VFS_SUCCESS &&
+            cold_mount() && file_mode_is("/fresh", 42, 7, 0644),
+            name, 0, "new file lost");
+    require(simplefs_chmod("/fresh", 0640, 42) == VFS_SUCCESS &&
+            cold_mount() && file_mode_is("/fresh", 42, 7, 0640),
+            name, 1, "mode change lost");
+
+    uint32_t old_writes = writes;
+    uint32_t old_flushes = flushes;
+    require(simplefs_chmod("/fresh", 0640, 42) == VFS_SUCCESS &&
+            simplefs_open("/fresh", VFS_O_TRUNC, NULL) == VFS_SUCCESS &&
+            writes == old_writes && flushes == old_flushes,
+            name, 2, "unchanged metadata caused a write or flush");
+    require(op_append() == 700 && cold_mount() &&
+            simplefs_read("/old", sizeof(old_data), data, sizeof(data)) == 700 &&
+            !memcmp(data, new_data, 700),
+            name, 3, "appended bytes lost");
+    require(simplefs_copyfile("/gap", "/copy") == VFS_SUCCESS && cold_mount() &&
+            simplefs_read("/copy", 0, data, sizeof(data)) == 700 &&
+            !memcmp(data, new_data, 700),
+            name, 4, "new copy lost");
+    require(simplefs_unlink("/fresh") == VFS_SUCCESS && cold_mount() &&
+            simplefs_stat("/fresh", &info) == VFS_ENOENT,
+            name, 5, "empty file reappeared");
+    write_back = 0;
+    puts("[PASS] create, chmod, append, copy and unlink survive immediate power loss");
+}
+
+static void check_uncertain_append(void) {
+    const char *name = "uncertain append";
+    uint8_t data[sizeof(old_data) + 701];
+
+    write_back = 1;
+    for (uint32_t lost = 0; lost < 2; lost++) {
+        prepare_disk(8);
+        require(simplefs_chmod("/old", 0600, 0) == VFS_SUCCESS,
+                name, lost, "setup");
+        fail_flush = flushes + 1;  /* Data made it. The new length may not. */
+        require(op_append() == VFS_EIO &&
+                simplefs_open("/probe", VFS_O_CREAT, NULL) == VFS_EIO,
+                name, lost, "failed publication allowed further use");
+        fail_flush = flushes;
+        require(simplefs_mount(&device) == VFS_EIO &&
+                simplefs_read("/old", 0, data, sizeof(data)) == VFS_EIO,
+                name, lost, "failed mount allowed access");
+        fail_flush = NO_FAULT;
+        require(lost ? cold_mount() : simplefs_mount(&device) == VFS_SUCCESS,
+                name, lost, "recovery failed");
+
+        uint32_t total;
+        uint32_t available;
+        simplefs_usage(&total, &available);
+        require(available == (lost ? 8u : 6u) &&
+                file_mode_is("/old", 0, 0, 0600) &&
+                simplefs_open("/probe", VFS_O_CREAT, NULL) == VFS_SUCCESS &&
+                simplefs_write("/probe", 0, old_data, sizeof(old_data)) == (int)sizeof(old_data) &&
+                cold_mount(), name, lost, "incorrect space or mode after recovery");
+        int size = simplefs_read("/old", 0, data, sizeof(data));
+        require(size == (int)sizeof(old_data) + (lost ? 0 : 700) &&
+                !memcmp(data, old_data, sizeof(old_data)) &&
+                (lost || !memcmp(data + sizeof(old_data), new_data, 700)),
+                name, lost, "stale length or reused live sectors");
+    }
+    write_back = 0;
+    puts("[PASS] failed length flush recovers both old and new versions on remount");
+}
+
 static void apply_event(uint8_t *image, uint32_t index) {
     memcpy(image + events[index].lba * SECTOR_SIZE, events[index].data, SECTOR_SIZE);
 }
@@ -585,9 +669,12 @@ static uint32_t check_cuts(const char *name, int (*run)(void),
     require(run() >= 0 && simplefs_read("/old", 0, actual, sizeof(actual)) == size &&
             (size <= 0 || memcmp(actual, expected, (size_t)size) == 0),
             name, 0, "incorrect committed contents");
+    uint32_t committed = event_count;
+    require(committed > 0 && events[committed - 1].lba == NO_FAULT,
+            name, 0, "returned before the final flush");
     printf("[IO] %s: sector writes=%u, flushes=%u\n", name, writes, flushes);
     if (run == op_append) {
-        require(writes == 4 && flushes == 1, name, 0, "append rewrote old sectors");
+        require(writes == 4 && flushes == 2, name, 0, "unexpected append I/O cost");
     } else {
         if (run == op_overwrite || run == op_patch_byte) {
             require(writes == 7 && flushes == 2, name, 0, "unexpected patch I/O cost");
@@ -615,7 +702,8 @@ static uint32_t check_cuts(const char *name, int (*run)(void),
             require(simplefs_mount(&device) == VFS_SUCCESS, name, cases,
                     "cannot mount after power cut");
             int n = simplefs_read("/old", 0, actual, sizeof(actual));
-            require((n == (int)sizeof(old_data) && !memcmp(actual, old_data, sizeof(old_data))) ||
+            require((first < committed && n == (int)sizeof(old_data) &&
+                     !memcmp(actual, old_data, sizeof(old_data))) ||
                     (n == size && (size <= 0 || !memcmp(actual, expected, (size_t)size))),
                     name, cases, "mixed file after power cut");
             n = simplefs_read("/probe", 0, actual, sizeof(actual));
@@ -687,6 +775,8 @@ static int run_faults(const char *image) {
     check_copy(image);
     check_staging_errors();
     check_write_boundaries();
+    check_durable_returns();
+    check_uncertain_append();
     check_power_cuts();
     check_directory_error(image, DIR_STORED);
     check_directory_error(image, DIR_UNREADABLE);

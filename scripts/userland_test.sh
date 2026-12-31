@@ -81,25 +81,40 @@ DRIVE="blkdebug:$work/write-error.conf:$OS_IMG" run_scenario write-error
 python3 tools/simplefs.py check "$OS_IMG" --lba "$FS_PARTITION_LBA" ||
   fail "filesystem is inconsistent after failed writes"
 
-# The first write is the mount-time allocation hint. Arm only after this
-# write and the fixture copy's data flush, then fail the overwrite barrier.
-cp "$SOURCE_IMG" "$OS_IMG" || fail "cannot copy the image"
-cat > "$work/overwrite-error.conf" <<CONF
+# Start counting only at the first write, past any startup flushes.
+after_flushes() {
+  local completed=$1 event=${2:-flush_to_disk} i
+  cat <<CONF
 [set-state]
 event = "write_aio"
 state = "1"
 new_state = "2"
+CONF
+  for ((i = 2; i < completed + 2; i++)); do
+    cat <<CONF
 [set-state]
-event = "flush_to_disk"
-state = "2"
-new_state = "3"
+event = "$event"
+state = "$i"
+new_state = "$((i + 1))"
+CONF
+  done
+}
+
+fail_flush_rule() {
+  cat <<CONF
 [inject-error]
 event = "flush_to_disk"
 iotype = "flush"
-state = "3"
+state = "$(($1 + 2))"
 errno = "5"
 once = "on"
 CONF
+}
+
+# Allow the fixture copy's data and directory, then fail the patch data.
+cp "$SOURCE_IMG" "$OS_IMG" || fail "cannot copy the image"
+{ after_flushes 2; fail_flush_rule 2; } > "$work/overwrite-error.conf" ||
+  fail "cannot prepare overwrite error"
 DRIVE="blkdebug:$work/overwrite-error.conf:$OS_IMG" run_scenario overwrite-error
 python3 tools/simplefs.py check "$OS_IMG" --lba "$FS_PARTITION_LBA" ||
   fail "filesystem is inconsistent after failed overwrite"
@@ -107,35 +122,25 @@ python3 tools/simplefs.py cat "$OS_IMG" ut.patch --lba "$FS_PARTITION_LBA" |
   cmp - <(sed '1s/^Welcome/WXlcome/' user/root/readme.txt) ||
   fail "host did not recover the retried overwrite"
 
-# echo writes its argument and newline separately. Pass both data barriers
-# and arm the fault for the following explicit sync or shutdown.
-cat > "$work/after-echo.conf" <<CONF
-[set-state]
-event = "write_aio"
-state = "1"
-new_state = "2"
-[set-state]
-event = "flush_to_disk"
-state = "2"
-new_state = "3"
-[set-state]
-event = "flush_to_disk"
-state = "3"
-new_state = "4"
-CONF
+# Allow the copy and the appended byte. Reject the new length's flush.
+cp "$SOURCE_IMG" "$OS_IMG" || fail "cannot copy the image"
+{ after_flushes 3; fail_flush_rule 3; } > "$work/append-error.conf" ||
+  fail "cannot prepare append error"
+DRIVE="blkdebug:$work/append-error.conf:$OS_IMG" run_scenario append-error
+run_scenario append-recovery
+
+# Opening a new file commits its directory entry. Echo's argument and
+# newline each need two flushes, one for data and one for the length.
+echo_flushes=5
 
 # Make the first file after the programs and the last directory sector unreadable
 # once the guest has run sync.
 cp "$SOURCE_IMG" "$OS_IMG" || fail "cannot copy the image"
 readme="$(python3 tools/simplefs.py list "$SOURCE_IMG" \
   --lba "$FS_PARTITION_LBA" | grep -n 'readme.txt' | cut -d: -f1)"
-cp "$work/after-echo.conf" "$work/read-error.conf" || fail "cannot prepare read error"
-cat >> "$work/read-error.conf" <<CONF
-[set-state]
-event = "flush_to_disk"
-state = "4"
-new_state = "5"
-CONF
+# An explicit sync with no pending writes reaches flush_to_os only in QEMU.
+after_flushes "$((echo_flushes + 1))" flush_to_os > "$work/read-error.conf" ||
+  fail "cannot prepare read error"
 for sector in "$((FS_PARTITION_LBA + 4))" \
   "$((FS_PARTITION_LBA + $(entry_field "$((readme - 1))" 36)))"; do
   cat >> "$work/read-error.conf" <<CONF
@@ -143,23 +148,20 @@ for sector in "$((FS_PARTITION_LBA + 4))" \
 event = "read_aio"
 iotype = "read"
 errno = "5"
-state = "5"
+state = "$((echo_flushes + 3))"
 sector = "$sector"
 once = "off"
 CONF
 done
 DRIVE="blkdebug:$work/read-error.conf:$OS_IMG" run_scenario read-error
 
-# The shutdown flush fails. Retrying must actually shut down.
-cp "$work/after-echo.conf" "$work/flush-error.conf" || fail "cannot prepare flush error"
-cat >> "$work/flush-error.conf" <<CONF
-[inject-error]
-event = "flush_to_disk"
-iotype = "flush"
-state = "4"
-errno = "5"
-once = "on"
-CONF
+# QEMU skips flush_to_disk after committed writes. Fail a further append's
+# data flush to leave dirty sectors, then fail the first shutdown flush.
+{
+  after_flushes "$((echo_flushes + 1))"
+  fail_flush_rule "$echo_flushes"
+  fail_flush_rule "$((echo_flushes + 1))"
+} > "$work/flush-error.conf" || fail "cannot prepare flush error"
 for action in reboot poweroff; do
   cp "$SOURCE_IMG" "$OS_IMG" || fail "cannot copy the image"
   DRIVE="blkdebug:$work/flush-error.conf:$OS_IMG" run_scenario "flush-$action"

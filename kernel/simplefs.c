@@ -34,7 +34,6 @@ static int simplefs_mounted;
 static uint8_t simplefs_sector_used[SIMPLEFS_MAX_TRACKED_SECTORS / 8];
 
 static int simplefs_read_entry(uint32_t index, struct simplefs_dir_entry *entry);
-static int simplefs_write_superblock(void);
 static int simplefs_find_entry(const char *name, uint32_t *index_out,
                                struct simplefs_dir_entry *entry_out);
 
@@ -138,7 +137,6 @@ static int simplefs_entry_valid(const struct simplefs_dir_entry *entry) {
 
 static int simplefs_rebuild_allocation_map(void) {
     struct simplefs_dir_entry entry;
-    uint32_t high_water = SIMPLEFS_DATA_START;
     uint32_t first;
 
     simplefs_bitmap_clear_all();
@@ -174,13 +172,11 @@ static int simplefs_rebuild_allocation_map(void) {
         if (status != VFS_SUCCESS) {
             return status;
         }
-        if (entry.start_sector + entry.allocated_sectors > high_water) {
-            high_water = entry.start_sector + entry.allocated_sectors;
-        }
     }
 
-    simplefs_sb.next_free_sector = high_water;
-    return simplefs_write_superblock();
+    /* The legacy next_free_sector field is only a hint. Rebuild the exact
+     * allocation map in memory without rewriting the disk at mount. */
+    return VFS_SUCCESS;
 }
 
 static int simplefs_normalize_path(const char *path, char *name_out) {
@@ -215,18 +211,6 @@ static int simplefs_normalize_path(const char *path, char *name_out) {
     return simplefs_name_is_dots(name_out) ? VFS_EINVAL : VFS_SUCCESS;
 }
 
-static int simplefs_write_superblock(void) {
-    uint8_t sector[SECTOR_SIZE];
-
-    memset(sector, 0, sizeof(sector));
-    memcpy(sector, &simplefs_sb, sizeof(simplefs_sb));
-
-    if (simplefs_dev->write_sector(simplefs_dev, 0, sector) != BLKDEV_SUCCESS) {
-        return VFS_EIO;
-    }
-    return VFS_SUCCESS;
-}
-
 static int simplefs_read_entry(uint32_t index, struct simplefs_dir_entry *entry) {
     uint8_t sector[SECTOR_SIZE];
     uint32_t entries_per_sector = SECTOR_SIZE / sizeof(struct simplefs_dir_entry);
@@ -255,7 +239,6 @@ static int simplefs_flush(struct block_device *dev) {
 static int simplefs_write_entry(uint32_t index, const struct simplefs_dir_entry *entry) {
     uint8_t sector[SECTOR_SIZE];
     uint8_t before[SECTOR_SIZE];
-    struct simplefs_dir_entry old;
     uint32_t entries_per_sector = SECTOR_SIZE / sizeof(struct simplefs_dir_entry);
     uint32_t sector_lba = simplefs_sb.dir_start + (index / entries_per_sector);
     uint32_t sector_offset = (index % entries_per_sector) * sizeof(struct simplefs_dir_entry);
@@ -268,7 +251,9 @@ static int simplefs_write_entry(uint32_t index, const struct simplefs_dir_entry 
         return VFS_EIO;
     }
 
-    memcpy(&old, sector + sector_offset, sizeof(old));
+    if (memcmp(sector + sector_offset, entry, sizeof(*entry)) == 0) {
+        return VFS_SUCCESS;
+    }
     memcpy(before, sector, sizeof(before));
     memcpy(sector + sector_offset, entry, sizeof(*entry));
 
@@ -285,12 +270,10 @@ static int simplefs_write_entry(uint32_t index, const struct simplefs_dir_entry 
         return VFS_EIO;
     }
 
-    /* A stale directory must never name a sector we have since reused. */
-    if (old.used && old.allocated_sectors &&
-        (!entry->used || entry->start_sector != old.start_sector ||
-         entry->allocated_sectors < old.allocated_sectors) &&
-        simplefs_flush(simplefs_dev) != VFS_SUCCESS) {
-        /* Both the new and old extents may be reachable until recovery. */
+    /* Success commits the name, mode and length, even if the old sectors
+     * stay in use. A failed flush leaves the published version uncertain.
+     * Stop access until a remount can rebuild the bitmap from stable data. */
+    if (simplefs_flush(simplefs_dev) != VFS_SUCCESS) {
         simplefs_mounted = 0;
         return VFS_EIO;
     }
@@ -371,8 +354,6 @@ static int simplefs_allocate_sectors(uint32_t count, uint32_t *start_out) {
                 return status;
             }
             *start_out = start;
-            /* The bitmap is authoritative. Mount rebuilds the legacy high
-             * water hint from the directory, including in-place appends. */
             return VFS_SUCCESS;
         }
 
@@ -458,8 +439,8 @@ static void simplefs_copy_name(char *dest, const char *src) {
 
 int simplefs_format(struct block_device *dev) {
     uint8_t sector[SECTOR_SIZE];
-    int status;
 
+    simplefs_mounted = 0;
     if (simplefs_validate_dev(dev) != VFS_SUCCESS) {
         return VFS_EINVAL;
     }
@@ -489,10 +470,9 @@ int simplefs_format(struct block_device *dev) {
         }
     }
 
-    status = simplefs_rebuild_allocation_map();
-    if (status != VFS_SUCCESS) {
-        simplefs_mounted = 0;
-        return status;
+    if (simplefs_flush(dev) != VFS_SUCCESS ||
+        simplefs_rebuild_allocation_map() != VFS_SUCCESS) {
+        return VFS_EIO;
     }
 
     simplefs_mounted = 1;
@@ -507,7 +487,9 @@ int simplefs_mount(struct block_device *dev) {
         return VFS_EINVAL;
     }
 
-    if (dev->read_sector(dev, 0, sector) != BLKDEV_SUCCESS) {
+    /* Resolve a warm remount's pending writes before reading metadata. */
+    if (simplefs_flush(dev) != VFS_SUCCESS ||
+        dev->read_sector(dev, 0, sector) != BLKDEV_SUCCESS) {
         return VFS_EIO;
     }
 
@@ -525,15 +507,9 @@ int simplefs_mount(struct block_device *dev) {
         return VFS_EIO;
     }
 
-    /* A warm remount may still have an uncertain directory in the cache. */
-    if (simplefs_flush(dev) != VFS_SUCCESS) {
-        return VFS_EIO;
-    }
     simplefs_dev = dev;
-    int status = simplefs_rebuild_allocation_map();
-    if (status != VFS_SUCCESS) {
-        simplefs_mounted = 0;
-        return status;
+    if (simplefs_rebuild_allocation_map() != VFS_SUCCESS) {
+        return VFS_EIO;
     }
 
     simplefs_mounted = 1;
@@ -804,7 +780,7 @@ int simplefs_copyfile(const char *source, const char *target) {
 /*
  * The old file keeps its sectors until all the new data is on disk. There is
  * no temporary filename to race with another process or to clean up on error.
- * Like the rest of SimpleFS, this assumes serialized access, not crash recovery.
+ * As elsewhere, access is serialized and directory sectors must write atomically.
  */
 int simplefs_copyfile_as(const char *source, const char *target,
                          uint32_t uid, uint32_t gid) {

@@ -685,11 +685,36 @@ def scenario_overwrite_error(machine):
     power_off(machine)
 
 
+def scenario_append_error(machine):
+    """The directory sector was written, but its flush failed."""
+    boot(machine)
+    expect_equal("create a durable copy", machine.run("cp readme.txt durable"), "")
+    expect_equal("failed append publication reaches the writer",
+                 machine.run("echo >> durable"), "write error: input/output error\n")
+    expect_equal("retry flush on the same disk", machine.run("sync"), "")
+    expect_equal("sync alone cannot restore the allocation map",
+                 machine.run("cat durable"), "sh: cat: input/output error\n")
+    machine.send(b"reboot\r")
+    expect_equal("reboot after uncertain append", machine.wait_exit(), 0)
+    machine.wait_marker("SYSTEM_RESTART")
+
+
+def scenario_append_recovery(machine):
+    boot(machine)
+    machine.wait_marker("ROOT_DISK_OK")
+    with open("user/root/readme.txt", encoding="utf-8") as source:
+        expected = source.read() + "\n"
+    expect_equal("remount recovers the flushed append", machine.run("cat durable"), expected)
+    expect_equal("append after remount", machine.run("echo next >> durable"), "")
+    expect_equal("remount allows further changes", machine.run("cat durable"), expected + "next\n")
+    power_off(machine)
+
+
 def scenario_read_error(machine):
     """From the first sync on, readme.txt and the last entries are unreadable."""
     boot(machine)
-    machine.run("echo old > copy.txt")
-    machine.run("sync")
+    expect_equal("prepare read fault fixture", machine.run("echo old > copy.txt"), "")
+    expect_equal("trigger read faults after sync", machine.run("sync"), "")
     expect_equal("async read propagates a disk error",
                  machine.run("usertests aio-error"),
                  "ok   async data error reaches caller\n")
@@ -707,6 +732,8 @@ def scenario_flush_error(machine, command):
     """A failed final flush must return to the same shell and allow retry."""
     boot(machine)
     expect_equal("write before flush", machine.run("echo retry > dirty"), "")
+    expect_equal("dirty the device with an unpublished append",
+                 machine.run("echo >> dirty"), "write error: input/output error\n")
     expect_equal(f"{command} reports a failed flush", machine.run(command),
                  f"sh: {command}: input/output error\n")
     log = machine.kernel_text().splitlines()
@@ -778,6 +805,8 @@ SCENARIOS = {
     "write-error": scenario_write_error,
     "read-error": scenario_read_error,
     "overwrite-error": scenario_overwrite_error,
+    "append-error": scenario_append_error,
+    "append-recovery": scenario_append_recovery,
     "flush-reboot": lambda guest: scenario_flush_error(guest, "reboot"),
     "flush-poweroff": lambda guest: scenario_flush_error(guest, "poweroff"),
     "first-launch": scenario_first_launch,
