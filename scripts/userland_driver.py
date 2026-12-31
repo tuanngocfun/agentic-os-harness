@@ -210,6 +210,9 @@ def scenario_main(machine):
     check_shell_input(machine)
     check_failed_launches(machine)
     check_failed_copy(machine)
+    # Compare a multi-sector file read against the synchronous pipe path.
+    expect_equal("wc read-ahead across sectors", machine.run("wc usertests"),
+                 machine.run("cat usertests | wc"))
     expect("wc refuses files it would ignore",
            "usage" in machine.run("wc kept.txt readme.txt"))
 
@@ -229,7 +232,9 @@ def scenario_main(machine):
            "\n".join(line for line in text.splitlines()
                      if not line.startswith("ok ")))
 
-    for test in ("small writes are all or nothing", "select counts ready bits",
+    for test in ("async private across fork and cleared by exec",
+                 "async snapshot survives replacement and close",
+                 "small writes are all or nothing", "select counts ready bits",
                  "hangup cannot appear as a timeout on an infinite wait",
                  "poll wakes for the second descriptor before the deadline",
                  "dropped uid and same-user signal", "group range",
@@ -685,6 +690,9 @@ def scenario_read_error(machine):
     boot(machine)
     machine.run("echo old > copy.txt")
     machine.run("sync")
+    expect_equal("async read propagates a disk error",
+                 machine.run("usertests aio-error"),
+                 "ok   async data error reaches caller\n")
     for command in ("ls", "cat readme.txt", "wc readme.txt",
                     "hexdump readme.txt", "cp readme.txt copy.txt"):
         text = machine.run(command)

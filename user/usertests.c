@@ -438,6 +438,80 @@ static void test_pipe_readers(void) {
 }
 
 /* Check that a failed small write makes no partial change to the pipe. */
+static int collect_read(void *buffer, uint32_t size) {
+    int status;
+    while ((uint32_t)(status = aio_read_result(buffer, size)) == SYSCALL_EAGAIN) {
+        (void)yield();
+    }
+    return status;
+}
+
+/* The blkdebug read-error scenario rejects readme.txt's data sector. */
+static int test_aio_error(void) {
+    int fd = open("/readme.txt", O_RDONLY);
+    char byte = 'x';
+    check("async data error reaches caller",
+          fd >= 0 && aio_read_start(fd, 0, 1) == 0 &&
+          is_error(collect_read(&byte, 1), SYSCALL_EIO) && byte == 'x' &&
+          is_error(aio_read_cancel(), SYSCALL_EINVAL));
+    (void)close(fd);
+    return failures;
+}
+
+static void test_async_read(void) {
+    char data[521];
+    char out[16];
+    uint32_t status;
+    const char *path = "/ut.aio";
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC);
+    memset(data, 'A', sizeof(data));
+    memcpy(data + 512, "BCDEFGHIJ", 9);
+    check("async fixture", fd >= 0 && write(fd, data, sizeof(data)) == sizeof(data));
+    check("async requires a readable regular file",
+          is_error(aio_read_start(fd, 0, 1), SYSCALL_EBADF) &&
+          is_error(aio_read_start(STDIN, 0, 1), SYSCALL_EBADF));
+    (void)close(fd);
+    fd = open(path, O_RDWR);
+    check("async count limits", fd >= 0 &&
+          is_error(aio_read_start(fd, 0, 0), SYSCALL_EINVAL) &&
+          is_error(aio_read_start(fd, 0, AIO_READ_MAX + 1), SYSCALL_EINVAL));
+    check("async sector boundary and busy slot",
+          aio_read_start(fd, 510, 12) == 0 &&
+          is_error(aio_read_start(fd, 0, 1), SYSCALL_EBUSY) &&
+          collect_read(out, sizeof(out)) == 2 && !memcmp(out, "AA", 2) &&
+          lseek(fd, 0, SYS_SEEK_CUR) == 0);
+    check("async retry after short or invalid buffer",
+          aio_read_start(fd, 512, 12) == 0 &&
+          is_error(collect_read(out, 8), SYSCALL_E2BIG) &&
+          is_error(collect_read(NULL, 9), SYSCALL_EFAULT) &&
+          collect_read(out, sizeof(out)) == 9 && !memcmp(out, data + 512, 9) &&
+          is_error(aio_read_result(out, 9), SYSCALL_EINVAL));
+    check("async EOF and cancel",
+          aio_read_start(fd, UINT32_MAX, 1) == 0 && collect_read(NULL, 0) == 0 &&
+          aio_read_start(fd, 0, 512) == 0 && aio_read_cancel() == 0 &&
+          is_error(aio_read_cancel(), SYSCALL_EINVAL));
+    check("async timer completion", aio_read_start(fd, 512, 1) == 0 &&
+          sleep_ms(30) == 0 && collect_read(out, 1) == 1 && out[0] == 'B');
+    check("async submission before fork", aio_read_start(fd, 513, 1) == 0);
+    int child = fork();
+    if (!child) {
+        char *args[] = {"usertests", "aio-exec", NULL};
+        if (!is_error(aio_read_result(out, 1), SYSCALL_EINVAL) ||
+            aio_read_start(fd, 514, 1) != 0) {
+            exit(1);
+        }
+        (void)exec("/usertests", args);
+        exit(2);
+    }
+    check("async private across fork and cleared by exec",
+          child > 0 && waitpid(child, &status, 0) == child && status == 0 &&
+          collect_read(out, 1) == 1 && out[0] == 'C');
+    check("async snapshot survives replacement and close",
+          aio_read_start(fd, 0, 1) == 0 && write(fd, "z", 1) == 1 &&
+          close(fd) == 0 && unlink(path) == 0 &&
+          collect_read(out, 1) == 1 && out[0] == 'A');
+}
+
 static void test_nonblocking_io(void) {
     static char block[4096];
     char byte;
@@ -880,6 +954,12 @@ static void test_long_line(void) {
 }
 
 int main(int argc, char **argv) {
+    if (argc == 2 && strcmp(argv[1], "aio-exec") == 0) {
+        return !is_error(aio_read_cancel(), SYSCALL_EINVAL);
+    }
+    if (argc == 2 && strcmp(argv[1], "aio-error") == 0) {
+        return test_aio_error();
+    }
     if (argc == 2 && strcmp(argv[1], "overwrite-error") == 0) {
         return test_overwrite_error();
     }
@@ -898,6 +978,7 @@ int main(int argc, char **argv) {
     test_background_input();
     test_pipe_stream();
     test_pipe_readers();
+    test_async_read();
     test_nonblocking_io();
     test_select();
     test_poll_descriptors();

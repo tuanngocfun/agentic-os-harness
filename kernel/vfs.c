@@ -153,6 +153,50 @@ int vfs_open_as(const char *path, uint32_t flags, uint32_t uid, uint32_t gid) {
     return fd;
 }
 
+int vfs_start_read(int fd, uint32_t offset, uint32_t count,
+                   struct vfs_read_request *request) {
+    struct simplefs_file_info file;
+
+    if (!vfs_fd_valid(fd) || !(vfs_open_files[fd].flags & VFS_O_RDONLY)) {
+        return VFS_EBADF;
+    }
+    if (!request || !count || count > SECTOR_SIZE) {
+        return VFS_EINVAL;
+    }
+    if (!vfs_mounted) {
+        return VFS_EIO;
+    }
+
+    /* Resolve metadata synchronously while the mapping is stable. A later
+     * disk command drains this read before it can reuse any sector. */
+    int status = simplefs_stat(vfs_open_files[fd].path, &file);
+    if (status < 0) {
+        return status;
+    }
+    request->sector.detach = NULL;
+    request->sector.status = BLKDEV_SUCCESS;
+    request->first = offset % SECTOR_SIZE;
+    if (offset >= file.size) {
+        request->length = 0;
+        return VFS_SUCCESS;
+    }
+    if (count > file.size - offset) {
+        count = file.size - offset;
+    }
+    if (count > SECTOR_SIZE - request->first) {
+        count = SECTOR_SIZE - request->first;
+    }
+    request->length = count;
+    uint32_t lba = file.start_sector + offset / SECTOR_SIZE;
+    if (vfs_root_dev->start_read) {
+        status = vfs_root_dev->start_read(vfs_root_dev, lba, &request->sector);
+    } else {
+        /* A RAM disk has no pending transfer. */
+        status = vfs_root_dev->read_sector(vfs_root_dev, lba, request->sector.data);
+    }
+    return status == BLKDEV_SUCCESS ? VFS_SUCCESS : VFS_EIO;
+}
+
 int vfs_read(int fd, void *buffer, uint32_t count) {
     int status;
 

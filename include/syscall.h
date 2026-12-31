@@ -60,7 +60,12 @@ struct process *process_spawn_kernel(const char *path);
 #define SYS_CHMOD   42
 #define SYS_GETGID  43
 #define SYS_SETGID  44
-#define SYS_MAX     44
+#define SYS_AIO_READ_START  48
+#define SYS_AIO_READ_RESULT 49
+#define SYS_AIO_READ_CANCEL 50
+#define SYS_MAX     50
+
+#define AIO_READ_MAX 512u
 
 /* A poll result counts array entries with nonzero revents. */
 #define POLL_MAX_FDS 16u

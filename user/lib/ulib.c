@@ -109,6 +109,18 @@ int try_write(int fd, const void *buffer, uint32_t count) {
     return syscall3(SYS_TRY_WRITE, (uint32_t)fd, (uint32_t)buffer, count);
 }
 
+int aio_read_start(int fd, uint32_t offset, uint32_t count) {
+    return syscall3(SYS_AIO_READ_START, (uint32_t)fd, offset, count);
+}
+
+int aio_read_result(void *buffer, uint32_t capacity) {
+    return syscall3(SYS_AIO_READ_RESULT, (uint32_t)buffer, capacity, 0);
+}
+
+int aio_read_cancel(void) {
+    return syscall3(SYS_AIO_READ_CANCEL, 0, 0, 0);
+}
+
 int write_all(int fd, const void *buffer, uint32_t count) {
     const char *bytes = buffer;
     uint32_t done = 0;

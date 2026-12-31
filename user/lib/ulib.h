@@ -52,6 +52,12 @@ int write(int fd, const void *buffer, uint32_t count);
 /* Never wait for pipe capacity, pipe data or console input. */
 int try_read(int fd, void *buffer, uint32_t count);
 int try_write(int fd, const void *buffer, uint32_t count);
+/* One positional read at a time. A request of 1..AIO_READ_MAX bytes ends
+ * at the first sector boundary or EOF. It never changes the open offset.
+ * Result returns EAGAIN until ready. E2BIG and EFAULT allow a retry. */
+int aio_read_start(int fd, uint32_t offset, uint32_t count);
+int aio_read_result(void *buffer, uint32_t capacity);
+int aio_read_cancel(void);
 /* Writes everything or returns a negative error. */
 int write_all(int fd, const void *buffer, uint32_t count);
 int lseek(int fd, int32_t offset, uint32_t whence);

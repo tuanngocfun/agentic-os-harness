@@ -3,6 +3,7 @@
 #include "scheduler.h"
 #include "string.h"
 #include "vfs.h"
+#include "allocator.h"
 #include "pipe.h"
 #include "uaccess.h"
 #include "console.h"
@@ -142,10 +143,22 @@ int process_fd_close(struct process *proc, int fd) {
     return vfs_close(handle);
 }
 
+void process_discard_read(struct process *proc) {
+    struct vfs_read_request *request = proc->async_read;
+    if (request) {
+        if (request->sector.detach) {
+            request->sector.detach(&request->sector);
+        }
+        proc->async_read = NULL;
+        kfree(request);
+    }
+}
+
 void process_fd_close_on_exec(struct process *proc) {
     if (!proc) {
         return;
     }
+    process_discard_read(proc);
     for (int fd = 0; fd < PROCESS_MAX_FDS; fd++) {
         if (proc->fds[fd].kind != PROCESS_FD_NONE &&
             (proc->fds[fd].flags & PROCESS_FD_CLOEXEC) != 0) {
@@ -158,6 +171,7 @@ void process_fd_close_all(struct process *proc) {
     if (!proc) {
         return;
     }
+    process_discard_read(proc);
     for (int fd = 0; fd < PROCESS_MAX_FDS; fd++) {
         if (proc->fds[fd].kind != PROCESS_FD_NONE) {
             (void)process_fd_close(proc, fd);

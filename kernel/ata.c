@@ -1,5 +1,6 @@
 #include "ata.h"
 #include "io.h"
+#include "timer.h"
 #include "string.h"
 #include <stddef.h>
 #include <stdint.h>
@@ -9,7 +10,8 @@
  *
  * Every wait is bounded: a disk that stops answering turns into BLKDEV_EIO
  * instead of hanging the kernel. Interrupts from the drives stay disabled
- * (nIEN), so all transfers complete synchronously inside the caller.
+ * (nIEN). A split-phase read can overlap user code. The timer or caller
+ * polls it, and a conflicting command drains it before selecting a drive.
  */
 
 #define ATA_REG_DATA        0
@@ -42,6 +44,7 @@ struct ata_drive {
     uint16_t control;
     uint8_t slave;
     uint8_t present;
+    uint8_t offline;
 };
 
 static struct ata_drive ata_drives[ATA_MAX_DRIVES];
@@ -88,7 +91,91 @@ static int ata_finish(const struct ata_drive *drive) {
             (ATA_STATUS_ERR | ATA_STATUS_DF)) ? BLKDEV_EIO : BLKDEV_SUCCESS;
 }
 
+/* Serialized by the uniprocessor interrupt gates. A detached request still
+ * owns the bus until its data is drained. Never keep a process pointer here. */
+static struct {
+    const struct ata_drive *drive;
+    struct block_read *request;
+    uint32_t started;
+    int transferred;
+} pending;
+
+static void ata_receive(const struct ata_drive *drive, uint8_t *out) {
+    for (uint32_t i = 0; i < ATA_WORDS; i++) {
+        uint16_t word = io_in16(drive->io_base + ATA_REG_DATA);
+        if (out) {
+            out[i * 2] = (uint8_t)word;
+            out[i * 2 + 1] = (uint8_t)(word >> 8);
+        }
+    }
+}
+
+static void ata_detach(struct block_read *request) {
+    if (pending.request == request) {
+        pending.request = NULL;
+    }
+}
+
+static void ata_complete(int status) {
+    if (pending.request) {
+        pending.request->status = status;
+        pending.request->detach = NULL;
+    }
+    pending.request = NULL;
+    pending.drive = NULL;
+}
+
+static void ata_timeout(void) {
+    /* A late sector could be mistaken for the next command. Leave both
+     * devices on this channel offline until the next hardware reset. */
+    for (int i = 0; i < ATA_MAX_DRIVES; i++) {
+        if (ata_drives[i].io_base == pending.drive->io_base) {
+            ata_drives[i].offline = 1;
+        }
+    }
+    ata_complete(BLKDEV_EIO);
+}
+
+void ata_poll_read(void) {
+    const struct ata_drive *drive = pending.drive;
+    if (!drive) {
+        return;
+    }
+
+    uint8_t status = io_in8(drive->io_base + ATA_REG_STATUS);
+    if (!(status & ATA_STATUS_BSY)) {
+        if (status & (ATA_STATUS_ERR | ATA_STATUS_DF)) {
+            ata_complete(BLKDEV_EIO);
+            return;
+        }
+        if (!pending.transferred && (status & ATA_STATUS_DRQ)) {
+            ata_receive(drive, pending.request ? pending.request->data : NULL);
+            pending.transferred = 1;
+            ata_settle(drive);
+            status = io_in8(drive->io_base + ATA_REG_STATUS);
+        }
+        if (pending.transferred && !(status & (ATA_STATUS_BSY | ATA_STATUS_DRQ))) {
+            ata_complete((status & (ATA_STATUS_ERR | ATA_STATUS_DF)) ?
+                         BLKDEV_EIO : BLKDEV_SUCCESS);
+            return;
+        }
+    }
+    if (timer_get_ticks() - pending.started >= 500u) {
+        ata_timeout();
+    }
+}
+
 static int ata_select(const struct ata_drive *drive, uint8_t head_bits) {
+    /* Timer ticks cannot advance inside a synchronous disk syscall. */
+    for (uint32_t i = 0; pending.drive && i < ATA_POLL_LIMIT; i++) {
+        ata_poll_read();
+    }
+    if (pending.drive) {
+        ata_timeout();
+    }
+    if (drive->offline) {
+        return BLKDEV_EIO;
+    }
     if (ata_wait_idle(drive) != BLKDEV_SUCCESS) {
         return BLKDEV_EIO;
     }
@@ -98,7 +185,7 @@ static int ata_select(const struct ata_drive *drive, uint8_t head_bits) {
     return ata_wait_idle(drive);
 }
 
-static int ata_start(const struct ata_drive *drive, uint32_t lba,
+static int ata_issue(const struct ata_drive *drive, uint32_t lba,
                      uint8_t command) {
     if (ata_select(drive, (uint8_t)(lba >> 24)) != BLKDEV_SUCCESS) {
         return BLKDEV_EIO;
@@ -109,13 +196,32 @@ static int ata_start(const struct ata_drive *drive, uint32_t lba,
     io_out8(drive->io_base + ATA_REG_LBA2, (uint8_t)(lba >> 16));
     io_out8(drive->io_base + ATA_REG_COMMAND, command);
     ata_settle(drive);
-    return ata_wait_data(drive);
+    return BLKDEV_SUCCESS;
 }
 
 static int ata_range_valid(const struct block_device *dev, uint32_t lba,
                            uint32_t count) {
     return count > 0 && lba < dev->sector_count &&
            count <= dev->sector_count - lba;
+}
+
+static int ata_start_read(struct block_device *dev, uint32_t lba,
+                          struct block_read *request) {
+    const struct ata_drive *drive = dev->private_data;
+
+    if (!request || !ata_range_valid(dev, lba, 1)) {
+        return BLKDEV_EINVAL;
+    }
+    if (ata_issue(drive, lba, ATA_CMD_READ) != BLKDEV_SUCCESS) {
+        return BLKDEV_EIO;
+    }
+    request->status = BLKDEV_PENDING;
+    request->detach = ata_detach;
+    pending.request = request;
+    pending.drive = drive;
+    pending.transferred = 0;
+    pending.started = timer_get_ticks();
+    return BLKDEV_SUCCESS;
 }
 
 static int ata_read_sector(struct block_device *dev, uint32_t lba,
@@ -126,14 +232,11 @@ static int ata_read_sector(struct block_device *dev, uint32_t lba,
     if (!buffer || !ata_range_valid(dev, lba, 1)) {
         return BLKDEV_EINVAL;
     }
-    if (ata_start(drive, lba, ATA_CMD_READ) != BLKDEV_SUCCESS) {
+    if (ata_issue(drive, lba, ATA_CMD_READ) != BLKDEV_SUCCESS ||
+        ata_wait_data(drive) != BLKDEV_SUCCESS) {
         return BLKDEV_EIO;
     }
-    for (uint32_t i = 0; i < ATA_WORDS; i++) {
-        uint16_t word = io_in16(drive->io_base + ATA_REG_DATA);
-        out[i * 2] = (uint8_t)word;
-        out[i * 2 + 1] = (uint8_t)(word >> 8);
-    }
+    ata_receive(drive, out);
     return ata_finish(drive);
 }
 
@@ -145,7 +248,8 @@ static int ata_write_sector(struct block_device *dev, uint32_t lba,
     if (!buffer || !ata_range_valid(dev, lba, 1)) {
         return BLKDEV_EINVAL;
     }
-    if (ata_start(drive, lba, ATA_CMD_WRITE) != BLKDEV_SUCCESS) {
+    if (ata_issue(drive, lba, ATA_CMD_WRITE) != BLKDEV_SUCCESS ||
+        ata_wait_data(drive) != BLKDEV_SUCCESS) {
         return BLKDEV_EIO;
     }
     for (uint32_t i = 0; i < ATA_WORDS; i++) {
@@ -267,6 +371,7 @@ int ata_init(void) {
         dev->write_sector = ata_write_sector;
         dev->read_sectors = ata_read_sectors;
         dev->write_sectors = ata_write_sectors;
+        dev->start_read = ata_start_read;
         dev->flush = ata_flush;
         dev->private_data = drive;
         found++;

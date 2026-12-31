@@ -24,8 +24,19 @@ int main(int argc, char **argv) {
             return 1;
         }
     }
-    while ((count = read(fd, buffer, sizeof(buffer))) > 0) {
+    count = read(fd, buffer, sizeof(buffer));
+    while (count > 0) {
         bytes += (uint32_t)count;
+        /* Overlap the next file sector with counting this one. Standard
+         * input may be a pipe or terminal and always uses ordinary read. */
+        int ahead = argc > 1 && count == (int)sizeof(buffer);
+        if (ahead) {
+            int status = aio_read_start(fd, bytes, sizeof(buffer));
+            if (status < 0) {
+                count = status;
+                break;
+            }
+        }
         for (int i = 0; i < count; i++) {
             char c = buffer[i];
             int space = c == ' ' || c == '\t' || c == '\n';
@@ -33,6 +44,14 @@ int main(int argc, char **argv) {
             lines += c == '\n';
             words += !space && !in_word;
             in_word = !space;
+        }
+        if (ahead) {
+            while ((uint32_t)(count = aio_read_result(buffer, sizeof(buffer))) ==
+                   SYSCALL_EAGAIN) {
+                (void)yield();
+            }
+        } else {
+            count = argc > 1 ? 0 : read(fd, buffer, sizeof(buffer));
         }
     }
     if (count < 0) {

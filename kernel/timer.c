@@ -1,4 +1,5 @@
 #include "timer.h"
+#include "ata.h"
 #include "scheduler.h"
 #include "process.h"
 #include "console.h"
@@ -21,6 +22,7 @@ void timer_handler(void) {
 
 uint32_t timer_interrupt(uint32_t interrupted_esp) {
     timer_ticks++;
+    ata_poll_read();
     console_poll_serial();
     process_wake_sleepers(timer_ticks);
     uint32_t next_esp = scheduler_preempt(interrupted_esp);

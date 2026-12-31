@@ -789,6 +789,63 @@ static uint32_t syscall_tcsetpgrp(struct process *current, uint32_t pgid) {
     return SYSCALL_SUCCESS;
 }
 
+static uint32_t syscall_aio_start(struct process *current, int fd,
+                                  uint32_t offset, uint32_t count) {
+    enum process_fd_kind kind;
+    int handle;
+    if (current->async_read) {
+        return SYSCALL_EBUSY;
+    }
+    if (!count || count > AIO_READ_MAX) {
+        return SYSCALL_EINVAL;
+    }
+    if (process_fd_get(current, fd, &kind, &handle) != VFS_SUCCESS ||
+        kind != PROCESS_FD_VFS) {
+        return SYSCALL_EBADF;
+    }
+    struct vfs_read_request *request = kmalloc(sizeof(*request));
+    if (!request) {
+        return SYSCALL_ENOMEM;
+    }
+    int status = vfs_start_read(handle, offset, count, request);
+    if (status != VFS_SUCCESS) {
+        kfree(request);
+        return syscall_from_vfs_status(status);
+    }
+    current->async_read = request;
+    return SYSCALL_SUCCESS;
+}
+
+static uint32_t syscall_aio_result(struct process *current, uint32_t buffer,
+                                   uint32_t capacity) {
+    struct vfs_read_request *request = current->async_read;
+    if (!request) {
+        return SYSCALL_EINVAL;
+    }
+    if (request->sector.status == BLKDEV_PENDING) {
+        ata_poll_read();
+        if (request->sector.status == BLKDEV_PENDING) {
+            return SYSCALL_EAGAIN;
+        }
+    }
+    if (request->sector.status != BLKDEV_SUCCESS) {
+        process_discard_read(current);
+        return SYSCALL_EIO;
+    }
+    uint32_t size = request->length;
+    if (capacity < size) {
+        return SYSCALL_E2BIG;
+    }
+    if (size) {
+        int status = copy_to_user(buffer, request->sector.data + request->first, size);
+        if (status != UACCESS_SUCCESS) {
+            return status == UACCESS_ENOMEM ? SYSCALL_ENOMEM : SYSCALL_EFAULT;
+        }
+    }
+    process_discard_read(current);
+    return size;
+}
+
 static uint32_t syscall_poll(struct process *current, uint32_t user_fds,
                              uint32_t count, int32_t timeout_ms,
                              struct syscall_dispatch_control *control) {
@@ -863,6 +920,16 @@ static uint32_t syscall_userland(uint32_t syscall_num, uint32_t arg1,
             return syscall_unlink(arg1, current->uid);
         case SYS_COPYFILE:
             return syscall_copyfile(arg1, arg2, current->uid, current->gid);
+        case SYS_AIO_READ_START:
+            return syscall_aio_start(current, (int)arg1, arg2, arg3);
+        case SYS_AIO_READ_RESULT:
+            return syscall_aio_result(current, arg1, arg2);
+        case SYS_AIO_READ_CANCEL:
+            if (!current->async_read) {
+                return SYSCALL_EINVAL;
+            }
+            process_discard_read(current);
+            return SYSCALL_SUCCESS;
         case SYS_POLL:
             return syscall_poll(current, arg1, arg2, (int32_t)arg3, control);
         case SYS_CHMOD:
@@ -1670,6 +1737,9 @@ static uint32_t syscall_handle(uint32_t syscall_num,
         case SYS_READDIR:
         case SYS_UNLINK:
         case SYS_COPYFILE:
+        case SYS_AIO_READ_START:
+        case SYS_AIO_READ_RESULT:
+        case SYS_AIO_READ_CANCEL:
         case SYS_POLL:
         case SYS_CHMOD:
         case SYS_GETUID:

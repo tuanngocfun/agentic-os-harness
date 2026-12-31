@@ -108,6 +108,9 @@ struct process {
     uint32_t heap_end;          // Current heap end (brk)
     uint32_t stack_limit;       // Lowest growable stack address (0 = fixed)
 
+    /* One private completion, dropped on successful exec or exit. */
+    struct vfs_read_request *async_read;
+
     // Local descriptors reference refcounted VFS open-file descriptions.
     struct process_fd fds[PROCESS_MAX_FDS];
 };
@@ -132,6 +135,7 @@ void process_set_address_space(struct process *proc, uint32_t cr3);
 int process_allow_test_marker(struct process *proc, uint32_t marker);
 int process_consume_test_marker(struct process *proc, uint32_t marker);
 void process_clear_test_markers(struct process *proc);
+void process_discard_read(struct process *proc);
 void process_fd_table_init(struct process *proc);
 /* Lowest unused descriptor, or VFS_EMFILE. */
 int process_fd_find_free(const struct process *proc);
