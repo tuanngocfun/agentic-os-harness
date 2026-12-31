@@ -722,6 +722,32 @@ static void test_fork_limit(void) {
     check("memory returned after forks", free_frames() == before);
 }
 
+/* More cycles than process slots, pipe slots, or open file handles.
+ * Leave the heap and descriptors live so exit and reap must recover them. */
+static void test_exit_reclamation(void) {
+    const uint32_t before = free_frames();
+    int ok = before != 0;
+
+    for (int cycle = 0; ok && cycle < 64; cycle++) {
+        uint32_t status = 1;
+        int pid = fork();
+        if (pid == 0) {
+            int fds[2];
+            volatile unsigned char *pages = alloc(16 * 4096);
+            if (!pages || pipe(fds) || open("/readme.txt", O_RDONLY) < 0) {
+                exit(1);
+            }
+            for (int i = 0; i < 16; i++) {
+                pages[i * 4096] = (unsigned char)(cycle + 1);
+            }
+            exit(0);
+        }
+        ok = pid > 0 && waitpid(pid, &status, 0) == pid && !status &&
+             free_frames() == before;
+    }
+    check("64 exits release heap frames and descriptors", ok);
+}
+
 static void test_memory(void) {
     volatile unsigned char stack[40000];
     uint32_t before;
@@ -880,6 +906,7 @@ int main(int argc, char **argv) {
     test_processes();
     test_fork_limit();
     test_memory();
+    test_exit_reclamation();
     test_bad_pointers();
     test_exec();
     test_long_line();

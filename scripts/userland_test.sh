@@ -51,6 +51,9 @@ text="$(python3 tools/simplefs.py cat "$OS_IMG" guest.txt \
 [ "$text" = "from the guest" ] || fail "unexpected guest file: $text"
 echo "[PASS] host reads the file the guest wrote"
 
+cp "$SOURCE_IMG" "$OS_IMG" || fail "cannot copy the image"
+run_scenario repeated-commands
+
 entry_field() {  # file number, byte offset in its directory entry
   od -An -tu4 -N 4 -j "$((FS_PARTITION_LBA * 512 + 512 + $1 * 64 + $2))" \
     "$SOURCE_IMG" | tr -d ' '

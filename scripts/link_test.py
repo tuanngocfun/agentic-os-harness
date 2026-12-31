@@ -18,7 +18,7 @@ def require(condition, message):
 
 
 def inspect(image, raw=None):
-    """Return total PT_LOAD memory in bytes, excluding gaps between segments."""
+    """Return PT_LOAD memory bytes and pages, excluding gaps between segments."""
     kernel = raw is not None
     require(len(image) >= HEADER.size + 2 * PROGRAM.size, "short ELF headers")
     ident, kind, cpu, version, entry, phoff, _, _, size, stride, count, *_ = HEADER.unpack_from(image)
@@ -30,7 +30,7 @@ def inspect(image, raw=None):
     require(entry == (base if kernel else base + phoff + stride * count), "wrong entry point")
 
     previous_end = base
-    memory = 0
+    memory = pages = 0
     raw_end = 0
     for index, flags in enumerate((5, 6)):  # RX code, RW data
         segment = PROGRAM.unpack_from(image, phoff + stride * index)
@@ -43,6 +43,7 @@ def inspect(image, raw=None):
         require(previous_end <= addr and addr + memsz <= limit, "shared or out-of-range page")
         previous_end = (addr + memsz + PAGE - 1) // PAGE * PAGE
         memory += memsz
+        pages += (addr % PAGE + memsz + PAGE - 1) // PAGE
         if index == 0:
             require(addr == entry and filesz > 0, "entry must start file-backed code")
         if kernel and filesz:
@@ -54,7 +55,7 @@ def inspect(image, raw=None):
         require(raw_end == len(raw), "unexpected bytes in boot payload")
     else:
         require(max(len(image), memory) <= USER_LIMIT, "user loader budget exceeded")
-    return memory
+    return memory, pages
 
 
 def check_rejections(image):
@@ -73,18 +74,19 @@ def check_rejections(image):
 
 def measure(kernel_dir, user_dir, programs):
     raw = (kernel_dir / "kernel.bin").read_bytes()
-    kernel_memory = inspect((kernel_dir / "kernel.elf").read_bytes(), raw)
-    user_bytes = sectors = 0
+    kernel_memory, _ = inspect((kernel_dir / "kernel.elf").read_bytes(), raw)
+    user_bytes = sectors = pages = 0
     for name in programs:
         path = user_dir / name
         image = path.read_bytes()
         try:
-            inspect(image)
+            _, mapped = inspect(image)
+            pages += mapped
         except ValueError as exc:
             raise ValueError(f"{path}: {exc}") from exc
         user_bytes += len(image)
         sectors += (len(image) + 511) // 512
-    return len(raw), kernel_memory, user_bytes, sectors
+    return len(raw), kernel_memory, user_bytes, sectors, pages
 
 
 def main(root, programs):
@@ -94,7 +96,8 @@ def main(root, programs):
     check_rejections((root / "user" / programs[0]).read_bytes())
     print(f"Identical objects, without vs with --gc-sections ({len(programs)} user programs)")
     for label, old, new in zip(("kernel.bin bytes", "kernel PT_LOAD bytes",
-                               "user ELF bytes", "user SimpleFS sectors"), before, after):
+                               "user ELF bytes", "user SimpleFS sectors",
+                               "user PT_LOAD pages summed across ELFs"), before, after):
         print(f"{label}: {old} -> {new}")
     require(after[0] <= before[0] and after[1] < before[1], "no kernel footprint improvement")
     require(after[2] < before[2] and after[3] < before[3], "no user footprint improvement")

@@ -9,6 +9,7 @@ import re
 import select
 import signal
 import socket
+import statistics
 import subprocess
 import sys
 import time
@@ -232,6 +233,7 @@ def scenario_main(machine):
                  "hangup cannot appear as a timeout on an infinite wait",
                  "poll wakes for the second descriptor before the deadline",
                  "dropped uid and same-user signal", "group range",
+                 "64 exits release heap frames and descriptors",
                  "copies release space"):
         expect(test, f"ok   {test}" in text.splitlines(), "missing guest result")
 
@@ -595,6 +597,34 @@ def check_groups(machine):
     expect_equal("remove temporary program", machine.run("rm groupid"), "")
 
 
+def scenario_repeated_commands(machine):
+    """Measure full serial command round trips. Time is diagnostic only."""
+    boot(machine)
+    machine.wait_marker("SHELL_READY")
+    initial = free_values(machine)
+    expect("free reports both memory and disk", len(initial) == 2, initial)
+    expect_equal("create a copy to replace", machine.run("cp readme.txt dest"), "")
+    for command, result in (("id", "uid=0\n"), ("echo bench >> log", ""),
+                            ("cp readme.txt dest", "")):
+        expect_equal("warm up " + command, machine.run(command), result)
+        samples = []
+        for _ in range(100):
+            start = time.monotonic_ns()
+            output = machine.run(command)
+            samples.append((time.monotonic_ns() - start) / 1e6)
+            if output != result:
+                raise Failure(f"{command!r} returned {output!r}, expected {result!r}")
+        print(f"[TIME] {command} (100 runs) median {statistics.median(samples):.2f} ms, "
+              f"p95 {sorted(samples)[94]:.2f} ms")
+    expect_equal("all appends reached the file", machine.run("cat log"), "bench\n" * 101)
+    with open("user/root/readme.txt", encoding="utf-8") as source:
+        expect_equal("final copy is complete", machine.run("cat dest"), source.read())
+    for name in ("log", "dest"):
+        expect_equal("remove " + name, machine.run("rm " + name), "")
+    expect_equal("repeated commands return memory and disk", free_values(machine), initial)
+    power_off(machine)
+
+
 def scenario_second_boot(machine):
     boot(machine)
     expect_equal("file survives a reboot", machine.run("cat kept.txt"),
@@ -734,6 +764,7 @@ CRASHES = [
 
 SCENARIOS = {
     "main": scenario_main,
+    "repeated-commands": scenario_repeated_commands,
     "second-boot": scenario_second_boot,
     "damaged": scenario_damaged,
     "write-error": scenario_write_error,
