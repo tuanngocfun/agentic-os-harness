@@ -387,18 +387,46 @@ def check_failed_launches(machine):
         expect_equal(f"{command!r} ends when it cannot fork", text,
                      "sh: fork: out of memory\n")
         expect_equal("no stage is left behind", processes(machine), before)
-    machine.run("sleep 3 &")
+    job = machine.run("sleep 60000 &")
+    match = re.fullmatch(r"\[(\d+)\]\n", job)
+    expect("the last process slot is occupied", match, job)
+    pid = match.group(1)
     for _ in range(10):
         text = machine.run("echo x | cat")
         if text != "sh: fork: out of memory\n":
             raise Failure(f"launch without a process slot: {text!r}")
-    time.sleep(3.5)
-    machine.run("")
+    # A real long-lived job holds the last slot. Neither inspection nor
+    # recovery can rely on forking a helper or on a job timing out.
+    listing = processes(machine)
+    expect("ps identifies the last job at capacity",
+           len(listing) == MAX_PROCESSES and (pid, "sleep") in listing, listing)
+    init = next(p for p, name in listing if name == "init")
+    expect_equal("kill requires a target even after -9", machine.run("kill -9"),
+                 "usage: kill [-9] PID...\n")
+    expect_equal("kill checks targets at capacity",
+                 machine.run(f"kill xyz 4294967296 0 {init}"),
+                 "kill: xyz: invalid argument\n"
+                 "kill: 4294967296: invalid argument\n"
+                 "kill: 0: no such process\n"
+                 f"kill: {init}: not permitted\n")
+    expect_equal("failed kills leave all jobs alone", processes(machine),
+                 listing)
+    expect_equal("kill frees the last slot despite another invalid target",
+                 machine.run(f"kill -9 nope {pid}"),
+                 f"kill: nope: invalid argument\n[{pid}] done\n")
+    expect_equal("only the selected job is gone", processes(machine), before)
     expect_equal("a launch without a process slot leaks nothing",
                  machine.run("leaks"), clean)
     end_sleepers(machine)
     expect_equal("a reader gets the terminal afterwards",
                  machine.run("echo x | cat"), "x\n")
+    for command in ("ps | cat", "/ps"):
+        listing = machine.run(command)
+        expect(f"{command!r} still runs the ps program",
+               " ps\n" in listing and " sh\n" in listing, listing)
+    for command in ("kill -9 | cat", "/kill -9"):
+        expect_equal(f"{command!r} still runs the kill program",
+                     machine.run(command), "usage: kill [-9] PID...\n")
 
 
 def check_failed_copy(machine):

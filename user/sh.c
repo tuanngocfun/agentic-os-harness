@@ -1,5 +1,6 @@
 /* Interactive shell: pipelines, redirection, background jobs, Ctrl-C. */
 #include "ulib.h"
+#include "job_commands.h"
 
 #define LINE_MAX     256
 #define KEY_INTERRUPT 0x03
@@ -376,9 +377,21 @@ static void run_line(const char *line) {
         return;
     }
     if (pipeline.count == 1 && !pipeline.background &&
-        !pipeline.stages[0].output && !pipeline.stages[0].input &&
-        run_builtin(&pipeline.stages[0])) {
-        return;
+        !pipeline.stages[0].output && !pipeline.stages[0].input) {
+        /* Keep recovery available even if fork cannot allocate a slot.
+         * Pipelines, redirections and background jobs still exec the tools. */
+        const struct stage *stage = &pipeline.stages[0];
+        if (strcmp(stage->argv[0], "ps") == 0) {
+            (void)command_ps();
+            return;
+        }
+        if (strcmp(stage->argv[0], "kill") == 0) {
+            (void)command_kill(stage->argc, stage->argv);
+            return;
+        }
+        if (run_builtin(stage)) {
+            return;
+        }
     }
     run_pipeline(&pipeline);
 }
