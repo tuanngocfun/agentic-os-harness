@@ -5,8 +5,9 @@ in QEMU into a user-mode shell. It is not production software.
 
 ## Features done
 
-The runtime tests boot the system in QEMU. Host tests exercise SimpleFS and
-pipe code under sanitizers and check the disk upgrade tool with Python. These
+The runtime tests boot the system in QEMU. Host tests exercise SimpleFS,
+pipes, ATA reads and the user heap under sanitizers. Python tests check
+the disk upgrade tool. These
 results cover the cases listed below on one emulated machine.
 
 | Feature | Test |
@@ -19,6 +20,10 @@ results cover the cases listed below on one emulated machine.
 | `poll`, `select` and nonblocking transfers on pipes and the console | `make test-ipc test-userland` |
 | `cp` keeps an existing target on insufficient space, read errors and rejected writes | `make test-simplefs test-userland` |
 | Staged file overwrites and ordered sector reuse under the disk model below | `make test-simplefs test-userland` |
+| Flush changed directory entries before success and remount without sector writes | `make test-simplefs test-userland` |
+| Catch, mask and ignore signals, interrupt waits and handle Ctrl-C from serial or PS/2 | `make test-userland test-ipc` |
+| Start, collect or cancel a positional read of up to one sector | `make test-ata-read test-userland` |
+| Reuse heap blocks and return unused pages while a program runs | `make test-user-heap test-userland` |
 | Reclaim heap pages, open files and pipes across 64 child exits | `make test-userland` |
 | Remove unused code and data from kernel and programs at link time | `make test-link test-userland` |
 | Inventory of the guest image and build tools | `make test-foundations` |
@@ -55,11 +60,16 @@ entry and flushes that change before reusing the old sectors. A rejected data
 write or data flush leaves the original bytes and file offset intact. `cp`
 uses the same ordering and also requires the target to be closed.
 
-Even a one-byte patch can fail for lack of space. Large replacements can
-delay other tasks because disk I/O is synchronous. Appends can extend a file
-in place. The last length or a new directory entry can still be lost before
-`sync`. A directory write with an uncertain outcome or a failed flush before
-reuse stops file access. Reboot and check which version survived.
+Even a one-byte patch can fail for lack of space. Large synchronous writes
+can delay other tasks. Appends can extend a file in place. SimpleFS flushes
+each changed directory entry before returning success, including length,
+creation, mode and deletion changes. Redirected `echo` writes its whole
+line in one call.
+
+If a directory write has an uncertain outcome or its flush fails, file
+access stops. Reboot and check which version survived. Mount flushes pending
+writes, validates the directory and rebuilds the allocation map in memory
+without writing any sectors. Existing version 1 disks keep their format.
 
 The power-cut tests start with a durable disk. They model atomic 512-byte
 sector writes, ordered updates to each sector and reliable flushes. They
@@ -85,8 +95,8 @@ Type `help` for the commands and `poweroff` to leave.
 
 The first launch creates `disk.img`. Later launches refresh the kernel and
 boot code while keeping installed programs and guest files. If you have an
-older disk, stop the guest and upgrade it to get the group-aware versions of
-`runas`, `id`, `ls` and `usertests`. Repeat after changing `user/`.
+older disk, stop the guest and upgrade it to get the current shell, `echo`,
+`wc`, `usertests` and other programs. Repeat after changing `user/`.
 
 ```bash
 make upgrade-disk                  # disk.img -> disk.upgraded.img
@@ -147,7 +157,42 @@ timeout waits indefinitely. `select` takes read and write sets and an optional
 `timeval`. Its exception set must be empty or null. The kernel samples waiting
 tasks every 10 ms. A ready descriptor can change before the next operation.
 Use `try_read` or `try_write` to get `SYSCALL_EAGAIN` when a transfer would
-block. Regular files use synchronous disk I/O.
+block. These calls still access regular files synchronously.
+
+For a regular file, `aio_read_start(fd, offset, count)` starts a positional
+read of 1–512 bytes, limited by the next sector boundary and EOF. The file
+offset stays put. Do other work, then call `aio_read_result(buf, capacity)`.
+Retry on `SYSCALL_EAGAIN`, fix the buffer on `SYSCALL_E2BIG` or
+`SYSCALL_EFAULT`, or discard the request with `aio_read_cancel()`.
+The kernel holds one result per process. Closing the file preserves it.
+Fork leaves it with the parent. Successful exec and exit discard it.
+
+Metadata lookup and writes are synchronous. One ATA transfer can overlap
+user code. A timer tick or a result call polls the device. Another command
+waits for the transfer to drain. A stuck transfer can take the channel
+offline until reset. For sequential reads, `wc FILE` batches four sectors
+per call. This was faster in QEMU than starting and collecting each sector.
+
+### Handle a signal
+
+Use `signal(signum, handler)`, `SIG_IGN` or `SIG_DFL` for `SIGINT`,
+`SIGTERM` and `SIGCHLD`. With `sigprocmask`, bit `1u << signum` represents
+a signal. `sigpending_mask()` reports pending bits. Repeats coalesce.
+`SIGKILL` cannot be caught or blocked. CPU faults still terminate the task.
+
+The kernel saves one return context per process. Handlers run one at a
+time on the user stack. A caught signal can interrupt a pipe read, sleep,
+poll or wait with `SYSCALL_EINTR`. Decide whether to retry in the caller.
+Fork copies dispositions and masks and clears pending signals in the child.
+Exec resets caught handlers and keeps ignored signals, masks and pending bits.
+
+### Reuse heap memory
+
+`alloc(size)` returns 16-byte aligned storage or `NULL`. `dealloc(ptr)`
+accepts `NULL` or a live allocation exactly once. Reused bytes may contain
+old data. The allocator splits free blocks, joins adjacent holes and
+returns whole unused pages at the top of the heap. Keep it out of signal
+handlers and avoid mixing it with manual `brk` changes.
 
 ### Run the tests
 
@@ -157,6 +202,7 @@ The tests require QEMU 4.2.1 and check its firmware files.
 export QEMU_BIOS_DIR=/path/to/qemu/share/qemu
 make test test-userland     # quick
 make test-simplefs test-ipc test-guest-disk  # host and guest regressions
+make test-user-heap test-ata-read  # allocator and driver under sanitizers
 make test-link test-foundations  # ELF layout, footprint, inventory and ranking
 make test-deep              # every feature on its own
 make test-static-analysis   # compiler warnings and cppcheck
@@ -167,7 +213,7 @@ GitHub builds a test image on every push and runs the tests offline.
 
 ### Design choices and costs
 
-Six agents rated nine options from 1 to 5. The default weights give risk
+At revision `3dba03c`, six agents rated nine options from 1 to 5. The default weights give risk
 reduction 35%, user impact 25%, CPU and runtime 10%, memory and disk 10%,
 simplicity 5%, confidence 5% and testability 10%. The first four choices
 were ordered overwrites, group permissions, build inventory and unused
@@ -186,21 +232,24 @@ It does not affect the score.
 
 | Measurement on this revision | Result |
 |---|---|
-| `make test-link`, same 20 programs linked without and with `--gc-sections` | 93,476 to 61,796 bytes, freeing 65 sectors inside the fixed-size image |
-| Kernel boot payload in that comparison | 65,554 bytes in both links due to alignment |
+| `make test-link`, same 20 programs linked without and with `--gc-sections` | 107,376 to 68,624 bytes, freeing 78 sectors inside the fixed-size image |
+| Kernel boot payload in that comparison | 69,650 bytes in both links due to alignment |
 | One primary GID per process | 64 bytes across 16 slots, six previously unused bits per disk entry |
-| `make test-simplefs`, 3,000-byte file | Appending 700 bytes takes 4 sector writes and 1 flush. Patching 1 or 2,000 bytes takes 7 writes and 2 flushes. |
+| Signal state and asynchronous read pointer | 108 bytes per process slot, plus 528 bytes and allocator overhead per outstanding read |
+| `make test-simplefs`, 32 directory slots | A complete name search reads 4 sectors, down from 32. No directory cache survives the call. |
+| `make test-simplefs`, 3,000-byte file | Appending 700 bytes takes 4 sector writes and 2 flushes. Patching 1 or 2,000 bytes takes 7 writes and 2 flushes. |
 
 `make test-userland` reports median and p95 wall time for 100 runs each of
-`id`, an append and a replacement copy. These include QEMU, serial I/O and
+`id`, an append, a replacement copy and `wc usertests`. These include QEMU, serial I/O and
 host scheduling. The test checks results and resource recovery without a
 timing threshold.
 
 This build keeps the freestanding i686 C toolchain. The linker drops unused
-sections before boot. User `alloc` keeps memory until process exit, and the
-kernel explicitly reclaims resources. Long-lived programs that allocate
-repeatedly would need a reuse strategy. A tracing collector would also need
-a way to identify live pointers and budget collection pauses.
+sections before boot. Explicit release costs 16 bytes per block plus alignment,
+and a first-fit search can visit every hole. The host test mixes 20,000
+operations in a 4 KiB arena. The guest test runs 4,096 reuse cycles and
+checks that freeing the tail restores the free frame count. A tracing
+collector would require identifying live pointers and budgeting pauses.
 
 ### Inspect a build
 
