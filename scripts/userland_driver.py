@@ -522,6 +522,8 @@ def scenario_flush_error(machine, command):
 def scenario_first_launch(machine):
     boot(machine)
     machine.run("echo keep me > mine.txt")
+    # Simulate an outdated program on a disk containing user files.
+    machine.run("echo obsolete > wc")
     power_off(machine)
 
 
@@ -529,6 +531,14 @@ def scenario_next_launch(machine):
     boot(machine)
     expect_equal("the guest's file is still there",
                  machine.run("cat mine.txt"), "keep me\n")
+    power_off(machine)
+
+
+def scenario_upgraded_launch(machine):
+    boot(machine)
+    expect_equal("upgrade installs wc", machine.run("wc mine.txt"), "1 2 8\n")
+    expect_equal("upgrade keeps guest content", machine.run("cat mine.txt"),
+                 "keep me\n")
     power_off(machine)
 
 
@@ -560,6 +570,7 @@ SCENARIOS = {
     "flush-poweroff": lambda guest: scenario_flush_error(guest, "poweroff"),
     "first-launch": scenario_first_launch,
     "next-launch": scenario_next_launch,
+    "upgraded-launch": scenario_upgraded_launch,
 }
 
 

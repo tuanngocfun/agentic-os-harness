@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Create and inspect SimpleFS images on the host.
+"""Create, inspect and upgrade SimpleFS images on the host.
 
     simplefs.py create --sectors N IMAGE FILE...
     simplefs.py list   IMAGE [--lba N]
     simplefs.py cat    IMAGE NAME [--lba N]
     simplefs.py check  IMAGE [--lba N]
+    simplefs.py upgrade IMAGE TEMPLATE --lba N --programs NAME...
 
 --lba is the first sector of the filesystem, for reading it out of a whole
 disk image. The filesystem must reach the end of the image, as it does on ours.
@@ -17,8 +18,11 @@ The layout and the rules in load() must match kernel/simplefs.c. All numbers are
     sectors 5-    file data; each file is one unbroken run of sectors
 """
 import argparse
+import fcntl
+import os
 import struct
 import sys
+import tempfile
 from pathlib import Path
 
 SECTOR = 512
@@ -46,11 +50,18 @@ def sectors_for(size):
 
 
 def valid_name(name):
-    return (0 < len(name) < NAME_MAX and b"/" not in name and
+    return (0 < len(name) < NAME_MAX and b"/" not in name and b"\0" not in name and
             name not in (b".", b".."))
 
 
 def create(image, sectors, files):
+    entries = [(path.name.encode("ascii"), path.read_bytes(), 0)
+               for path in files]
+    image.write_bytes(pack(sectors, entries))
+
+
+def pack(sectors, files):
+    """Pack (raw name, contents, flags) entries into a new filesystem."""
     if not DATA_START < sectors <= MAX_SECTORS:
         raise SimpleFSError(f"sector count must be {DATA_START + 1}..{MAX_SECTORS}")
     if len(files) > MAX_FILES:
@@ -59,27 +70,30 @@ def create(image, sectors, files):
     disk = bytearray(sectors * SECTOR)
     next_sector = DATA_START
     seen = set()
-    for index, path in enumerate(files):
-        name = path.name.encode("ascii")
+    for index, (name, data, flags) in enumerate(files):
         if not valid_name(name) or name in seen:
-            raise SimpleFSError(f"bad or repeated file name: {path.name}")
+            raise SimpleFSError(f"bad or repeated file name: {name!r}")
         seen.add(name)
-        data = path.read_bytes()
         count = sectors_for(len(data))
         if next_sector + count > sectors:
-            raise SimpleFSError(f"image is full at {path.name}")
+            raise SimpleFSError(f"image is full at {name!r}")
         ENTRY.pack_into(disk, DIR_START * SECTOR + index * ENTRY.size, 1, name,
-                        next_sector if count else 0, len(data), count, 0)
+                        next_sector if count else 0, len(data), count, flags)
         disk[next_sector * SECTOR:next_sector * SECTOR + len(data)] = data
         next_sector += count
     SUPERBLOCK.pack_into(disk, 0, MAGIC, VERSION, SECTOR, sectors, DIR_START,
                          DIR_SECTORS, DATA_START, next_sector, MAX_FILES)
-    image.write_bytes(disk)
+    return disk
 
 
 def load(image, lba):
     """Return {name: bytes}, raising SimpleFSError on any inconsistency."""
-    disk = image.read_bytes()[lba * SECTOR:]
+    return {name.decode("latin-1"): data for name, (data, _) in
+            unpack(image.read_bytes()[lba * SECTOR:]).items()}
+
+
+def unpack(disk):
+    """Keep names as bytes. No guest filename is ever used as a host path."""
     if not DATA_START < len(disk) // SECTOR <= MAX_SECTORS:
         raise SimpleFSError("image has an unsupported size")
     fields = SUPERBLOCK.unpack_from(disk, 0)
@@ -95,14 +109,12 @@ def load(image, lba):
     files = {}
     used = {}
     for index in range(MAX_FILES):
-        flag, raw, start, size, count, _ = ENTRY.unpack_from(
+        flag, raw, start, size, count, flags = ENTRY.unpack_from(
             disk, DIR_START * SECTOR + index * ENTRY.size)
         if not flag:
             continue
-        raw_name = raw.split(b"\0", 1)[0]
-        # Latin-1 maps each byte to one character, so names stay distinct.
-        name = raw_name.decode("latin-1")
-        if not valid_name(raw_name) or name in files:
+        name = raw.split(b"\0", 1)[0]
+        if not valid_name(name) or name in files:
             raise SimpleFSError(f"bad or repeated name in slot {index}")
         if sectors_for(size) > count:
             raise SimpleFSError(f"{name}: size exceeds its allocation")
@@ -112,8 +124,50 @@ def load(image, lba):
             if sector in used:
                 raise SimpleFSError(f"{name} and {used[sector]} share a sector")
             used[sector] = name
-        files[name] = disk[start * SECTOR:start * SECTOR + size]
+        files[name] = (disk[start * SECTOR:start * SECTOR + size], flags)
     return files
+
+
+def upgrade(image, template, lba, programs):
+    """Publish a sibling image with current boot code and programs. Never replace."""
+    image = image.resolve(strict=True)
+    if image.suffix != ".img" or not image.is_file() or lba < 1:
+        raise SimpleFSError("expected a regular guest disk with a partition")
+    output = image.with_suffix(".upgraded.img")
+    current = template.read_bytes()
+    split = lba * SECTOR
+    if (len(current) <= split or current[510:512] != b"\x55\xaa" or
+            current[450] != 0x7f or struct.unpack_from("<II", current, 454) !=
+            (lba, (len(current) - split) // SECTOR)):
+        raise SimpleFSError("invalid build image")
+    fresh = unpack(current[split:])
+    with image.open("r+b") as source:
+        try:
+            fcntl.lockf(source, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            raise SimpleFSError("cannot lock disk. Is a guest still running?") from error
+        if os.fstat(source.fileno()).st_size != len(current):
+            raise SimpleFSError("disk size differs from this build")
+        old = source.read()
+        if old[446:512] != current[446:512]:
+            raise SimpleFSError("partition layout differs from this build")
+        files = unpack(old[split:])
+        for program in programs:
+            name = program.encode("ascii")
+            if name not in fresh:
+                raise SimpleFSError(f"missing program in build image: {program}")
+            files[name] = fresh[name]
+        entries = [(name, data, flags) for name, (data, flags) in files.items()]
+        root = pack((len(current) - split) // SECTOR, entries)
+        # Link only after all bytes have reached disk. link() atomically
+        # refuses an existing destination, including dangling symlinks.
+        with tempfile.NamedTemporaryFile(dir=image.parent) as tmp:
+            tmp.write(current[:split])
+            tmp.write(root)
+            tmp.flush()
+            os.fsync(tmp.fileno())
+            os.link(tmp.name, output)
+    return output
 
 
 def main():
@@ -124,6 +178,11 @@ def main():
     make.add_argument("image", type=Path)
     make.add_argument("--sectors", type=int, required=True)
     make.add_argument("files", type=Path, nargs="*")
+    update = commands.add_parser("upgrade")
+    update.add_argument("image", type=Path)
+    update.add_argument("template", type=Path)
+    update.add_argument("--lba", type=int, required=True)
+    update.add_argument("--programs", nargs="+", required=True)
     for name in ("list", "cat", "check"):
         command = commands.add_parser(name)
         command.add_argument("image", type=Path)
@@ -135,6 +194,10 @@ def main():
     try:
         if args.command == "create":
             create(args.image, args.sectors, args.files)
+            return 0
+        if args.command == "upgrade":
+            output = upgrade(args.image, args.template, args.lba, args.programs)
+            print(f"Created {output}. Original guest disk unchanged.")
             return 0
         files = load(args.image, args.lba)
         if args.command == "cat":

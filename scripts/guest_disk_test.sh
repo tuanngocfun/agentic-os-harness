@@ -77,6 +77,19 @@ qemu_runtime_preflight || exit 1
 launch first-launch "$OS_IMG"
 launch next-launch "$disk"
 
+# Install updated programs on a new disk. The source keeps its old wc.
+upgraded="${disk%.img}.upgraded.img"
+original="$(sha256sum < "$disk")"
+[ "$(python3 tools/simplefs.py cat "$disk" wc --lba "$FS_PARTITION_LBA")" = obsolete ] ||
+  fail "the guest did not replace wc"
+make upgrade-disk DISK="$disk" || fail "cannot upgrade the disk"
+disk="$upgraded" launch upgraded-launch "$upgraded"
+[ "$(sha256sum < "$disk")" = "$original" ] || fail "upgrade changed the source disk"
+if make upgrade-disk DISK="$disk" >"$work/output" 2>&1; then
+  fail "a second upgrade overwrote an existing disk"
+fi
+echo "[PASS] updated user programs boot on a separate disk"
+
 before="$(files_hash)"
 image_time="$(stat -c %y "$OS_IMG")"
 make all >/dev/null || fail "make all failed"
@@ -113,7 +126,7 @@ for path in "$inside/x.img" "./$inside/x.img" "$PWD/$inside/x.img" \
   "$BUILD_DIR/../$inside/x.img" "$BUILD_DIR/missing/../$name/x.img" \
   "$work/dir/x.img" "$work/file.img" "$inside/new.img" "$work/dir/new.img" \
   "$work/new.img" "$inside/missing/new.img"; do
-  for target in guest-disk reset-disk; do
+  for target in guest-disk reset-disk upgrade-disk; do
     if make "$target" DISK="$path" >"$work/output" 2>&1; then
       fail "make $target accepted $path"
     fi
@@ -182,7 +195,7 @@ for _ in {1..100}; do
   sleep 0.1
 done
 grep -q ":$inode " /proc/locks || fail "QEMU did not lock its disk"
-for target in guest-disk reset-disk; do
+for target in guest-disk reset-disk upgrade-disk; do
   if make "$target" DISK="$work/twice.img" >"$work/output" 2>&1; then
     fail "make $target accepted the disk of a running guest"
   fi
