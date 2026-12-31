@@ -520,30 +520,3 @@ int make_path(const char *name, char *out, uint32_t size) {
     memcpy(out + start, name, length + 1);
     return 1;
 }
-
-static uint32_t heap_next;
-static uint32_t heap_limit;
-
-void *alloc(uint32_t size) {
-    uint32_t start;
-
-    if (heap_next == 0) {
-        heap_next = (uint32_t)syscall3(SYS_BRK, 0, 0, 0);
-        heap_limit = heap_next;
-    }
-    if (size == 0 || size > 0xFFFFFFFFu - 15u) {
-        return NULL;
-    }
-    size = (size + 15u) & ~15u;
-    if (size > heap_limit - heap_next) {
-        uint32_t wanted = heap_next + size;
-        if (wanted < heap_next ||
-            (uint32_t)syscall3(SYS_BRK, wanted, 0, 0) != wanted) {
-            return NULL;
-        }
-        heap_limit = wanted;
-    }
-    start = heap_next;
-    heap_next += size;
-    return (void *)start;
-}

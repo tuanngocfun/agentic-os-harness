@@ -238,6 +238,8 @@ def scenario_main(machine):
                  "hangup cannot appear as a timeout on an infinite wait",
                  "poll wakes for the second descriptor before the deadline",
                  "dropped uid and same-user signal", "group range",
+                 "4096 heap cycles reuse a pinned gap",
+                 "fork isolates heap metadata and data", "heap trim releases pages",
                  "64 exits release heap frames and descriptors",
                  "copies release space"):
         expect(test, f"ok   {test}" in text.splitlines(), "missing guest result")

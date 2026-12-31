@@ -853,6 +853,60 @@ static void test_memory(void) {
     (void)syscall3(SYS_BRK, base, 0, 0);
 }
 
+static uint32_t heap_break(void) {
+    return (uint32_t)syscall3(SYS_BRK, 0, 0, 0);
+}
+
+static void test_heap_reuse(void) {
+    uint32_t base = heap_break();
+    uint32_t frames = free_frames();
+    unsigned char *left = alloc(2048);
+    unsigned char *right = alloc(2048);
+    unsigned char *pin = alloc(4096);
+    uint32_t high = heap_break();
+
+    if (!left || !right || !pin) {
+        check("heap setup", 0);
+        return;
+    }
+    uintptr_t gap = (uintptr_t)left;
+    pin[4095] = 73;
+    uint32_t held = free_frames();
+    dealloc(right);
+    dealloc(left);
+    /* Each cycle needs the two freed blocks combined, then split. */
+    int ok = 1;
+    for (int n = 0; ok && n < 4096; n++) {
+        unsigned char *a = alloc(3000);
+        unsigned char *b = alloc(1024);
+        if (!a || !b) {
+            ok = 0;
+            break;
+        }
+        a[2999] = 47;
+        b[1023] = 91;
+        ok = (uintptr_t)a == gap && (uintptr_t)b + 1024 < (uintptr_t)pin &&
+             a[2999] == 47 && pin[4095] == 73;
+        dealloc(n & 1 ? a : b);
+        dealloc(n & 1 ? b : a);
+    }
+    check("4096 heap cycles reuse a pinned gap", ok && heap_break() == high);
+
+    uint32_t status = 1;
+    int pid = fork();
+    if (pid == 0) {
+        pin[4095] = 11;
+        dealloc(pin);
+        exit(heap_break() == base ? 0 : 1);
+    }
+    check("fork isolates heap metadata and data",
+          pid > 0 && waitpid(pid, &status, 0) == pid && status == 0 &&
+          pin[4095] == 73 && heap_break() == high);
+    dealloc(pin);
+    check("heap trim releases pages", held != 0 && held < frames &&
+          heap_break() == base && free_frames() == frames);
+}
+
 static int refuses(uint32_t number, uint32_t a, uint32_t b, uint32_t c) {
     int result = syscall3(number, a, b, c);
 
@@ -987,6 +1041,7 @@ int main(int argc, char **argv) {
     test_processes();
     test_fork_limit();
     test_memory();
+    test_heap_reuse();
     test_exit_reclamation();
     test_bad_pointers();
     test_exec();

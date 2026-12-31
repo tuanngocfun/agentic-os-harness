@@ -128,7 +128,10 @@ void report(const char *program, const char *subject, int error);
 /* Turn "note.txt" into "/note.txt". Returns 0 when it does not fit. */
 int make_path(const char *name, char *out, uint32_t size);
 
-/* Memory from the heap, never returned before exit. NULL when out of memory. */
+/* Single-threaded, 16-byte aligned heap. Do not mix with direct brk changes
+ * or call from a signal handler. Zero size and failed requests return NULL. */
 void *alloc(uint32_t size);
+/* Pass NULL or a live pointer from alloc, once. Reused storage is uninitialized. */
+void dealloc(void *ptr);
 
 #endif

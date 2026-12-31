@@ -86,7 +86,7 @@ KERNEL_OBJECTS = $(KERNEL_ENTRY_OBJ) $(ISR_OBJ) $(KERNEL_OBJ) $(VGA_OBJ) $(SERIA
 USER_PROGRAMS = init sh ls cat echo wc rm cp hexdump ps kill sleep free uptime crash usertests leaks id chmod runas
 USER_BUILD = $(BUILD_DIR)/user
 USER_ELFS = $(addprefix $(USER_BUILD)/,$(USER_PROGRAMS))
-USER_LIB_OBJS = $(USER_BUILD)/crt0.o $(USER_BUILD)/ulib.o
+USER_LIB_OBJS = $(USER_BUILD)/crt0.o $(USER_BUILD)/ulib.o $(USER_BUILD)/heap.o
 USER_CFLAGS = $(SECTION_CFLAGS) -std=gnu11 -Os -ffreestanding -fno-builtin -fno-stack-protector \
               -fno-pic -fno-pie -mno-sse -mno-mmx -msoft-float -Wall -Wextra -Werror \
               -Iinclude -I$(USER_DIR)/lib -MMD -MP
@@ -279,7 +279,7 @@ $(USER_BUILD)/crt0.o: $(USER_DIR)/lib/crt0.asm
 	@mkdir -p $(USER_BUILD)
 	$(NASM) -f elf32 $< -o $@
 
-$(USER_BUILD)/ulib.o: $(USER_DIR)/lib/ulib.c $(USER_FLAGS_STAMP)
+$(USER_BUILD)/ulib.o $(USER_BUILD)/heap.o: $(USER_BUILD)/%.o: $(USER_DIR)/lib/%.c $(USER_FLAGS_STAMP)
 	@mkdir -p $(USER_BUILD)
 	$(CC) $(USER_CFLAGS) -c $< -o $@
 
@@ -332,12 +332,13 @@ run-serial: guest-disk
 
 test: test-boot test-shell
 
-test-deep: test-foundations test-link test-ata-read test-marker-surface test-syscall test-exception test-exception-div0 test-exception-gpf test-exception-pagefault test-scheduler test-paging test-memory test-usermode test-timer test-timer-preemption test-allocator test-address-space test-syscall-negative test-syscall-file test-elf-loader test-process-syscall test-process-lifecycle test-exec-args test-process-fd test-e820-frame test-ramdisk test-vfs test-scheduler-safety test-vm test-ipc test-shell-io test-userland test-simplefs test-guest-disk
+test-deep: test-foundations test-link test-ata-read test-user-heap test-marker-surface test-syscall test-exception test-exception-div0 test-exception-gpf test-exception-pagefault test-scheduler test-paging test-memory test-usermode test-timer test-timer-preemption test-allocator test-address-space test-syscall-negative test-syscall-file test-elf-loader test-process-syscall test-process-lifecycle test-exec-args test-process-fd test-e820-frame test-ramdisk test-vfs test-scheduler-safety test-vm test-ipc test-shell-io test-userland test-simplefs test-guest-disk
 
+HOST_CC ?= gcc
 .PHONY: inventory test-foundations test-ata-read
 test-ata-read: guard-paths
 	@mkdir -p $(BUILD_DIR)
-	@$${HOST_CC:-gcc} -std=gnu11 -Wall -Wextra -Werror -Iinclude -g -no-pie \
+	@$(HOST_CC) -std=gnu11 -Wall -Wextra -Werror -Iinclude -g -no-pie \
 		-fsanitize=address,undefined -fno-sanitize-recover=all \
 		scripts/ata_read_test.c -o $(BUILD_DIR)/ata_read_test
 	@$(BUILD_DIR)/ata_read_test
@@ -348,6 +349,15 @@ inventory: all
 test-foundations: inventory
 	@python3 -B scripts/foundations_test.py
 	@python3 -B tools/rank_designs.py
+
+# Keep the host fixture address representable by the 32-bit brk ABI.
+.PHONY: test-user-heap
+test-user-heap: guard-paths
+	@mkdir -p $(BUILD_DIR)
+	@$(HOST_CC) -std=gnu11 -ffreestanding -Wall -Wextra -Werror -g \
+		-fno-pie -no-pie -fsanitize=address,undefined -fno-sanitize-recover=all \
+		-iquote include scripts/user_heap_test.c user/lib/heap.c -o $(BUILD_DIR)/user_heap_test
+	@$(BUILD_DIR)/user_heap_test
 
 # Relink the same objects without collection to isolate its footprint effect.
 test-link: all
