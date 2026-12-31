@@ -15,6 +15,7 @@
 
 static uint8_t disk[MAX_DISK_SECTORS * SECTOR_SIZE];
 static uint8_t pristine[sizeof(disk)];
+static uint32_t reads;
 static uint32_t writes;
 static uint32_t flushes;
 static uint32_t fail_flush = NO_FAULT;
@@ -63,6 +64,7 @@ static int disk_read(struct block_device *dev, uint32_t lba, void *buffer) {
     if (lba >= dev->sector_count) {
         return BLKDEV_EINVAL;
     }
+    reads++;
     if (lba == unreadable) {
         return BLKDEV_EIO;
     }
@@ -474,6 +476,41 @@ static void prepare_disk(uint32_t available) {
     writes = flushes = 0;
 }
 
+static void check_directory_reads(void) {
+    const char *name = "directory lookup";
+    struct simplefs_file_info info;
+    char path[16];
+
+    prepare_disk(5);
+    for (unsigned slot = 2; slot < SIMPLEFS_MAX_FILES; slot++) {
+        snprintf(path, sizeof(path), "/file%u", slot);
+        require(simplefs_open(path, VFS_O_CREAT, NULL) == VFS_SUCCESS,
+                name, slot, "create");
+        reads = 0;
+        require(simplefs_stat(path, &info) == VFS_SUCCESS &&
+                reads == 1 + slot / 8, name, slot, "expected one read per sector");
+    }
+    reads = 0;
+    require(simplefs_stat("/missing", &info) == VFS_ENOENT &&
+            reads == SIMPLEFS_DIR_SECTORS, name, 0, "miss");
+    require(simplefs_open("/extra", VFS_O_CREAT, NULL) == VFS_ENOSPC,
+            name, 0, "full directory");
+    unreadable = SIMPLEFS_DIR_START + 1;
+    reads = 0;
+    require(simplefs_stat("/gap", &info) == VFS_SUCCESS && reads == 1,
+            name, 0, "read past match");
+    require(simplefs_stat(path, &info) == VFS_EIO,
+            name, 0, "failed read treated as a missing entry");
+    unreadable = NO_FAULT;
+    require(simplefs_unlink("/file16") == VFS_SUCCESS &&
+            simplefs_open("/extra", VFS_O_CREAT, NULL) == VFS_SUCCESS &&
+            simplefs_mount(&device) == VFS_SUCCESS &&
+            simplefs_stat("/extra", &info) == VFS_SUCCESS &&
+            simplefs_stat("/file16", &info) == VFS_ENOENT,
+            name, 0, "reuse after deletion");
+    puts("[PASS] directory lookup reads each sector once and stops at a match or error");
+}
+
 static void check_staging_errors(void) {
     const char *name = "staged write";
     struct simplefs_file_info info;
@@ -773,6 +810,7 @@ static int run_faults(const char *image) {
     printf("[PASS] %u failed writes left files and free space intact\n", cases);
     check_modes(image);
     check_copy(image);
+    check_directory_reads();
     check_staging_errors();
     check_write_boundaries();
     check_durable_returns();

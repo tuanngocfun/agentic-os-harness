@@ -281,48 +281,36 @@ static int simplefs_write_entry(uint32_t index, const struct simplefs_dir_entry 
     return VFS_SUCCESS;
 }
 
-static int simplefs_find_entry(const char *name, uint32_t *index_out, struct simplefs_dir_entry *entry_out) {
-    struct simplefs_dir_entry entry;
+/* Read each directory sector at most once per search. A null name asks
+ * for the first free slot. Nothing is cached across filesystem operations. */
+static int simplefs_find_entry(const char *name, uint32_t *index_out,
+                               struct simplefs_dir_entry *entry_out) {
+    enum { PER_SECTOR = SECTOR_SIZE / sizeof(struct simplefs_dir_entry) };
+    struct simplefs_dir_entry entries[PER_SECTOR];
+    _Static_assert(sizeof(entries) == SECTOR_SIZE, "directory sector layout");
+    _Static_assert(PER_SECTOR * SIMPLEFS_DIR_SECTORS == SIMPLEFS_MAX_FILES,
+                   "directory size");
 
-    for (uint32_t i = 0; i < SIMPLEFS_MAX_FILES; i++) {
-        int status = simplefs_read_entry(i, &entry);
-        if (status != VFS_SUCCESS) {
-            return status;
+    for (uint32_t i = 0; i < SIMPLEFS_DIR_SECTORS; i++) {
+        uint32_t lba = simplefs_sb.dir_start + i;
+        if (simplefs_dev->read_sector(simplefs_dev, lba, entries) != BLKDEV_SUCCESS) {
+            return VFS_EIO;
         }
-
-        if (entry.used && strcmp(entry.name, name) == 0) {
+        for (uint32_t j = 0; j < PER_SECTOR; j++) {
+            const struct simplefs_dir_entry *entry = &entries[j];
+            if (name ? (!entry->used || strcmp(entry->name, name) != 0) : entry->used) {
+                continue;
+            }
             if (index_out) {
-                *index_out = i;
+                *index_out = i * PER_SECTOR + j;
             }
             if (entry_out) {
-                *entry_out = entry;
+                *entry_out = *entry;
             }
             return VFS_SUCCESS;
         }
     }
-
-    return VFS_ENOENT;
-}
-
-static int simplefs_find_free_entry(uint32_t *index_out) {
-    struct simplefs_dir_entry entry;
-
-    if (!index_out) {
-        return VFS_EINVAL;
-    }
-
-    for (uint32_t i = 0; i < SIMPLEFS_MAX_FILES; i++) {
-        int status = simplefs_read_entry(i, &entry);
-        if (status != VFS_SUCCESS) {
-            return status;
-        }
-        if (!entry.used) {
-            *index_out = i;
-            return VFS_SUCCESS;
-        }
-    }
-
-    return VFS_ENOSPC;
+    return name ? VFS_ENOENT : VFS_ENOSPC;
 }
 
 static int simplefs_allocate_sectors(uint32_t count, uint32_t *start_out) {
@@ -579,7 +567,7 @@ int simplefs_open_as(const char *path, uint32_t flags, uint32_t uid,
             return VFS_ENOENT;
         }
 
-        status = simplefs_find_free_entry(&index);
+        status = simplefs_find_entry(NULL, &index, NULL);
         if (status != VFS_SUCCESS) {
             return status;
         }
@@ -811,7 +799,7 @@ int simplefs_copyfile_as(const char *source, const char *target,
     }
     status = simplefs_find_entry(target_name, &index, &dst);
     if (status == VFS_ENOENT) {
-        status = simplefs_find_free_entry(&index);
+        status = simplefs_find_entry(NULL, &index, NULL);
         memset(&dst, 0, sizeof(dst));
         dst.used = 1;
         dst.flags = simplefs_file_flags(uid, gid, 0644);
