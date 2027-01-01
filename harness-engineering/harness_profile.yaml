@@ -2,8 +2,8 @@ profile_version: "2026-06-21"
 profile_name: "mimo-v2.5pro-os-harness-profile"
 project_phase: "boot_to_shell_proven_stage2_preemptive_memory_ramdisk_vfs_simplefs_file_syscalls_elf_loader_process_lifecycle_per_process_fds_marker_trust_exec_args_red_blue_qemu_evidence_cow_demand_guard_vm"
 source_of_truth: true
-status_last_verified: "2026-12-31"
-userland_last_verified: "2026-12-31"
+status_last_verified: "2027-01-01"
+userland_last_verified: "2027-01-01"
 
 scope_limits:
   broad_safety_proven: false
@@ -14,9 +14,10 @@ scope_limits:
     - "full_posix_io_multiplexing_async_writes_and_parallel_disk_transfers"
     - "smp_safe_scheduling"
     - "torn_sector_recovery_and_multi_operation_transactions"
-    - "authenticated_logins_supplementary_groups_and_terminal_isolation"
-    - "graphics"
-    - "networking"
+    - "authenticated_logins_and_independent_terminals"
+    - "windowing_and_multiple_displays"
+    - "tcp_routing_and_external_networks"
+    - "hierarchical_filesystems"
     - "broad_adversarial_security"
 
 format_policy:
@@ -144,7 +145,12 @@ claim_status:
   shutdown: "flush_failure_and_retry_with_userland_test"
   shell_recovery: "standalone_ps_kill_at_process_limit_with_userland_test"
   disk_upgrade: "separate_image_with_guest_disk_test"
-  networking: "not_started"
+  networking: "private_ne2000_arp_ipv4_udp_with_network_host_and_paired_guest_tests"
+  graphics: "foreground_rgb332_vga_and_text_recovery_with_graphics_pixel_test"
+  supplementary_groups: "group_permissions_and_inheritance_with_simplefs_userland_and_guest_disk_tests"
+  foreground_jobs: "atomic_group_assignment_and_console_access_with_userland_and_graphics_tests"
+  signal_timers: "usr1_usr2_and_one_shot_alarm_with_userland_test"
+  expanded_root: "v1_compatibility_and_128_slots_on_8_mib_with_simplefs_and_guest_disk_tests"
 
 fast_gates:
   - "make all"
@@ -157,6 +163,8 @@ fast_gates:
 
 deep_gates:
   - "make test-deep"
+  - "make test-network"
+  - "make test-graphics"
   - "make test-ata-read"
   - "make test-user-heap"
   - "make test-foundations"
@@ -254,6 +262,7 @@ routes:
       - "scripts/guest_disk.sh"
       - "scripts/guest_disk_test.sh"
       - "scripts/upgrade_test.py"
+      - "scripts/capacity_test.py"
       - "scripts/ata_read_test.c"
       - "scripts/user_heap_test.c"
       - "scripts/simplefs_host.c"
@@ -266,6 +275,25 @@ routes:
       - "make test-user-heap"
       - "make test-simplefs"
       - "make test-guest-disk"
+      - "make test-static-analysis"
+  guest_devices:
+    allowed_paths:
+      - "kernel/net.c"
+      - "kernel/ne2000.c"
+      - "kernel/vga.c"
+      - "kernel/console.c"
+      - "include/"
+      - "user/"
+      - "scripts/guest_pair.py"
+      - "scripts/net_host.c"
+      - "scripts/network_test.sh"
+      - "scripts/graphics_test.py"
+      - "scripts/graphics_test.sh"
+    required_gates:
+      - "make test"
+      - "make test-network"
+      - "make test-graphics"
+      - "make test-userland"
       - "make test-static-analysis"
   shell_runtime:
     allowed_paths:
@@ -355,9 +383,7 @@ mimo_next_tasks:
     success: "Keep expanding guest-only syscall, scheduler, paging, IPC, and ELF fuzz probes after each new feature lands."
 
 forbidden_next_breadth:
-  - "networking"
   - "more_shell_commands_without_tests"
-  - "graphics_mode"
   - "marketing_docs_claiming_advanced_core_complete"
 
 source_authority:

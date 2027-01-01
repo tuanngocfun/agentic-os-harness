@@ -3,9 +3,9 @@
 ## What this project does
 
 A teaching operating system for 32-bit x86. It boots from a disk image in QEMU
-and runs ring-3 programs from a small filesystem. It has no network stack and is
-not meant for production. What it does promise is the boundary between user
-programs and the kernel, and that is what we would like examined.
+and runs ring-3 programs from a small filesystem. Two guests can exchange
+IPv4 UDP datagrams over an optional private Ethernet link. The project
+focuses on the boundary between user programs and the kernel.
 
 ## Where untrusted input enters
 
@@ -18,6 +18,9 @@ programs and the kernel, and that is what we would like examined.
    on-disk field as hostile, as if someone handed the user a disk image.
 5. Bytes from the PS/2 keyboard and COM2: `kernel/keyboard.c`,
    `kernel/console.c`.
+6. Ethernet frames from the other guest enter through `kernel/ne2000.c`
+   and `kernel/net.c`. The peer is untrusted. There is no authentication
+   or encryption on the private link.
 
 ## What must hold
 
@@ -26,19 +29,21 @@ programs and the kernel, and that is what we would like examined.
 - A ring-3 program cannot run code in ring 0, halt or reset the machine except
   through the reboot call, or cause a kernel panic.
 - A ring-3 program cannot write to COM1. Tests treat COM1 as kernel evidence.
+- Only the foreground display owner can submit pixels. Background jobs
+  cannot read console input or take over a foreground job.
 - A damaged disk image cannot corrupt kernel memory or cause a panic.
 - Memory, processes, descriptors, and disk sectors are returned when a process
   ends or an operation fails.
 
 ## Out of scope
 
-- User authentication, supplementary groups and terminal isolation. The
-  initial shell has UID 0. Numeric UIDs, one optional primary GID and file
-  modes are teaching features. Open, exec and copy check the caller's
-  credentials. Inherited descriptors retain their rights after an ID change.
+- Login authentication and separate sessions. The initial shell has UID 0.
+  Open, exec and copy check numeric UIDs, primary and supplementary groups,
+  and file modes. Inherited file descriptors retain their rights after an
+  ID change.
 - Code built only with an `ENABLE_*_SELFTEST` define, and test scripts.
 - Physical attacks, malicious hardware, side channels, SMP, bugs in QEMU.
-- Losing recent writes on sudden power loss. There is no journal.
+- Torn sectors, devices that ignore flushes and multi-operation transactions.
 
 ## How we rate severity
 

@@ -5,18 +5,23 @@ in QEMU into a user-mode shell. It is not production software.
 
 ## Features done
 
-The runtime tests boot the system in QEMU. Host tests exercise SimpleFS,
-pipes, ATA reads and the user heap under sanitizers. Python tests check
-the disk upgrade tool. These
-results cover the cases listed below on one emulated machine.
+QEMU tests exercise the shell, compare rendered VGA pixels and exchange
+packets between two isolated guests. Host tests exercise SimpleFS, pipes,
+ATA reads, UDP and the user heap under sanitizers. Python tests check disk
+upgrades and validate captured packets independently of the guest.
 
 | Feature | Test |
 |---|---|
 | Two-stage bootloader, protected mode, shell on screen and keyboard | `make test` |
 | User-mode system: `/init`, a shell with pipes, redirection, background jobs, and Ctrl-C | `make test-userland` |
-| Programs include `ls cat echo wc rm cp hexdump ps kill sleep free uptime id chmod runas` | `make test-userland` |
+| Programs include `ls cat echo wc rm cp hexdump ps kill sleep free uptime id chmod runas paint udp` | `make test-userland` |
 | Standalone `ps` and `kill` work with all 16 process slots occupied | `make test-userland` |
-| Numeric users, primary groups and persistent owner/group/other modes | `make test-simplefs test-userland test-guest-disk` |
+| A foreground VGA drawing program with 320×200 pixels and 256 colors | `make test-graphics` |
+| ARP and IPv4 UDP between two guests on a private Ethernet link | `make test-network` |
+| 128 files on an 8 MiB root, with a migration path from 2 MiB | `make test-simplefs test-guest-disk` |
+| Foreground process groups control console input, output and graphics | `make test-userland test-graphics` |
+| User-defined signals, one-shot alarms and named `kill` signals | `make test-userland` |
+| Numeric users, primary and supplementary groups and persistent owner/group/other modes | `make test-simplefs test-userland test-guest-disk` |
 | `poll`, `select` and nonblocking transfers on pipes and the console | `make test-ipc test-userland` |
 | `cp` keeps an existing target on insufficient space, read errors and rejected writes | `make test-simplefs test-userland` |
 | Staged file overwrites and ordered sector reuse under the disk model below | `make test-simplefs test-userland` |
@@ -48,9 +53,15 @@ results cover the cases listed below on one emulated machine.
 
 ## Limits
 
-The OS runs on one CPU. It lacks networking, graphics, swap, full POSIX
-signals, authenticated logins, supplementary groups and terminal isolation.
-SimpleFS is flat, with up to 32 files in 2 MB.
+The kernel runs on one CPU without swap. The initial shell runs as root
+without a login. One console is shared by all jobs. There are no separate
+login terminals, window manager, TCP stack or network routing. Signal
+handlers run one at a time without automatic restart.
+
+SimpleFS uses a flat directory and contiguous extents. New disks have 128
+file slots and an 8 MiB root including metadata, installed programs and
+`readme.txt`. A version 1 disk keeps its 32 slots and 2 MiB root until
+you [upgrade a copy](#update-a-guest-disk).
 
 ### What survives a failed write
 
@@ -69,7 +80,7 @@ line in one call.
 If a directory write has an uncertain outcome or its flush fails, file
 access stops. Reboot and check which version survived. Mount flushes pending
 writes, validates the directory and rebuilds the allocation map in memory
-without writing any sectors. Existing version 1 disks keep their format.
+without writing any sectors. Both disk formats use this ordering.
 
 The power-cut tests start with a durable disk. They model atomic 512-byte
 sector writes, ordered updates to each sector and reliable flushes. They
@@ -91,12 +102,51 @@ make run           # shell in a QEMU window
 
 Type `help` for the commands and `poweroff` to leave.
 
+### Draw on the VGA screen
+
+Use `make run`, then type `paint` in the guest. Choose a brush with `1`
+through `8`, move with `wasd` and clear with `c`. Press Enter to apply a
+line, for example `2ddww`. Press Enter on an empty line to leave.
+
+One foreground process can call `gfx_open`, `gfx_blit` and `gfx_close`.
+Each pixel uses three red bits, three green bits and two blue bits. Exit,
+successful exec and loss of the foreground also restore the text display.
+The drawing is temporary. The serial console alone cannot show it.
+
+### Exchange data between two guests
+
+Set `QEMU_BIOS_DIR` as in [Run the tests](#run-the-tests), then use
+`make run-pair`. This starts two disposable copies of `build/os.img` on
+a private socket pair. There is no host network bridge. Prefix commands
+with the guest number. Wait for the listening message before sending.
+
+```text
+2 udp echo 7000
+1 echo hello | udp ask 2 7000
+```
+
+Guest 1 prints the returned `hello`. To transfer a file, start
+`2 udp recv 7000 > inbox`, then enter `1 udp send 2 7000 < readme.txt`.
+Check it with `2 cat inbox`. The listener receives one datagram and times
+out after roughly 30 seconds. Ctrl-D closes the pair and discards changes.
+
+The optional ISA NE2000 at port `0x300` uses the last MAC byte as the
+node in `10.77.0.0/24`. `udp` prints the address. Ports 1024–65535 accept
+checksummed UDP payloads up to 512 bytes. `udp_bind(0)` picks a free port.
+Each process can bind one port and queue two datagrams. Further arrivals
+are dropped until space is available. `udp_send` returns `SYSCALL_EAGAIN`
+during ARP resolution and `udp_recv` does so on an empty queue. Send
+success only confirms local submission. A reply confirms a round trip.
+Fork leaves the port with the parent. Successful exec and exit release it.
+The link has no encryption or peer authentication.
+
 ### Update a guest disk
 
 The first launch creates `disk.img`. Later launches refresh the kernel and
 boot code while keeping installed programs and guest files. If you have an
-older disk, stop the guest and upgrade it to get the current shell, `echo`,
-`wc`, `usertests` and other programs. Repeat after changing `user/`.
+older disk, stop the guest and upgrade a copy to get the larger root,
+the shell with atomic job launch, `paint` and `udp`. Repeat after changing
+`user/`.
 
 ```bash
 make upgrade-disk                  # disk.img -> disk.upgraded.img
@@ -105,8 +155,9 @@ make run-serial DISK=disk.upgraded.img
 
 For a custom disk, use `make upgrade-disk DISK=other.img`. The new image
 replaces **every name in `USER_PROGRAMS`** with the built version, including
-`id`, `chmod` and `runas`. It preserves the contents, owner, group and mode
-of all other files. The original stays untouched. The command refuses to overwrite an
+any files you previously named `paint` or `udp`. It preserves the contents,
+owner, group and mode of all other files. The original stays untouched.
+The command refuses to overwrite an
 existing output or publish an image that cannot fit the files. Only use
 `make reset-disk` if you want to **delete the entire selected guest disk**.
 
@@ -131,16 +182,19 @@ chmod 640 note
 exit
 ls -l
 runas 43:7 cat note
+runas 43:8,7 cat note
 runas 43:8 cat note
 ```
 
-The first `cat` prints `hello`. The second reports a permission error.
-`runas UID[:GID] COMMAND` accepts UIDs 0–65535 and one primary group 1–63.
-Omit the GID or use 0 for no group. Group 0 never matches and is hidden by
-`id` and `ls -l`. Only root can change IDs or shut down the OS. Fork and exec
-preserve both IDs. Nonroot processes can signal only the same UID.
+The first two reads print `hello`. The third reports a permission error.
+`runas UID[:GID[,GROUP...]] COMMAND` accepts UIDs 0–65535 and group IDs
+1–63. The first group is primary. Use 0 or omit it for no primary group.
+Group 0 never matches. `runas` clears any inherited supplementary list
+before setting the requested identity. `id` prints supplementary groups in
+ascending order. Only root can change IDs or call `setgroups`. Fork and exec
+preserve membership. Nonroot processes can signal only the same UID.
 
-New files inherit both IDs with mode 644. Older untagged files and the
+New files inherit the UID and primary GID with mode 644. Older untagged files and the
 supplied programs have UID 0, no group and mode 755. The kernel selects
 exactly one octal digit, in order of owner, matching group, then other.
 Only the owner and root can remove a file or change its mode. Replacing a
@@ -173,10 +227,21 @@ waits for the transfer to drain. A stuck transfer can take the channel
 offline until reset. For sequential reads, `wc FILE` batches four sectors
 per call. This was faster in QEMU than starting and collecting each sector.
 
+### Run jobs on the console
+
+The initial shell creates a foreground job with `fork_job` before the
+first child can run. Only that shell can pass the console to a child
+group. A background group cannot join the foreground on its own, read,
+write, clear the display or keep a graphics session. Redirect background
+output to a file, for example `echo finished > result &`. Pipes remain
+usable. Init and the controlling shell can still print diagnostics.
+A shell restart discards queued input.
+
 ### Handle a signal
 
 Use `signal(signum, handler)`, `SIG_IGN` or `SIG_DFL` for `SIGINT`,
-`SIGTERM` and `SIGCHLD`. With `sigprocmask`, bit `1u << signum` represents
+`SIGTERM`, `SIGCHLD`, `SIGUSR1`, `SIGUSR2` and `SIGALRM`. Both the shell
+and `/kill` accept names or numbers, for example `kill -USR1 PID`. With `sigprocmask`, bit `1u << signum` represents
 a signal. `sigpending_mask()` reports pending bits. Repeats coalesce.
 `SIGKILL` cannot be caught or blocked. CPU faults still terminate the task.
 
@@ -185,6 +250,12 @@ time on the user stack. A caught signal can interrupt a pipe read, sleep,
 poll or wait with `SYSCALL_EINTR`. Decide whether to retry in the caller.
 Fork copies dispositions and masks and clears pending signals in the child.
 Exec resets caught handlers and keeps ignored signals, masks and pending bits.
+
+`alarm(seconds)` schedules one `SIGALRM`. A new call returns the previous
+seconds remaining rounded up and replaces the timer. Zero cancels it.
+The 100 Hz tick counter supports up to 42,949,672 seconds. A child starts
+without an alarm. Exec preserves the time remaining. Long disk operations
+can delay ticks and delivery.
 
 ### Reuse heap memory
 
@@ -203,6 +274,7 @@ export QEMU_BIOS_DIR=/path/to/qemu/share/qemu
 make test test-userland     # quick
 make test-simplefs test-ipc test-guest-disk  # host and guest regressions
 make test-user-heap test-ata-read  # allocator and driver under sanitizers
+make test-network test-graphics  # packet captures and VGA pixel checks
 make test-link test-foundations  # ELF layout, footprint, inventory and ranking
 make test-deep              # every feature on its own
 make test-static-analysis   # compiler warnings and cppcheck
@@ -232,11 +304,14 @@ It does not affect the score.
 
 | Measurement on this revision | Result |
 |---|---|
-| `make test-link`, same 20 programs linked without and with `--gc-sections` | 107,376 to 68,624 bytes, freeing 78 sectors inside the fixed-size image |
-| Kernel boot payload in that comparison | 69,650 bytes in both links due to alignment |
+| `make test-link`, same 22 programs linked without and with `--gc-sections` | 132,604 to 83,996 bytes, freeing 96 sectors inside the fixed-size image |
+| Kernel boot payload in that comparison | 77,846 bytes in both links due to alignment |
 | One primary GID per process | 64 bytes across 16 slots, six previously unused bits per disk entry |
-| Signal state and asynchronous read pointer | 108 bytes per process slot, plus 528 bytes and allocator overhead per outstanding read |
-| `make test-simplefs`, 32 directory slots | A complete name search reads 4 sectors, down from 32. No directory cache survives the call. |
+| Supplementary groups | 8 bytes per process, no change to file metadata |
+| Signal state, alarm and asynchronous read pointer | 136 bytes per process slot, plus 528 bytes and allocator overhead per outstanding read |
+| UDP endpoint | 1,068 bytes before heap overhead, at most four frames processed per tick |
+| Active VGA session | 4,830 bytes before heap overhead for saved text and VGA state |
+| `make test-simplefs`, directory lookup | One read per sector until a match, at most 4 on v1 and 16 on v2. The larger allocation bitmap costs 1,536 extra bytes. |
 | `make test-simplefs`, 3,000-byte file | Appending 700 bytes takes 4 sector writes and 2 flushes. Patching 1 or 2,000 bytes takes 7 writes and 2 flushes. |
 
 `make test-userland` reports median and p95 wall time for 100 runs each of
