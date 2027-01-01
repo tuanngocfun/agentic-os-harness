@@ -371,14 +371,18 @@ static int file_mode_is(const char *path, uint32_t uid, uint32_t gid,
            FILE_MODE(info.flags) == mode;
 }
 
-static int check_access(uint32_t uid, uint32_t gid, uint32_t rights) {
-    return simplefs_open_as("/owned", VFS_O_RDONLY, uid, gid, NULL) ==
+static struct file_identity identity(uint32_t uid, uint32_t gid) {
+    return (struct file_identity){uid, gid, 0};
+}
+
+static int check_access(struct file_identity who, uint32_t rights) {
+    return simplefs_open_as("/owned", VFS_O_RDONLY, who, NULL) ==
                ((rights & 4) ? VFS_SUCCESS : VFS_EPERM) &&
-           simplefs_open_as("/owned", VFS_O_WRONLY, uid, gid, NULL) ==
+           simplefs_open_as("/owned", VFS_O_WRONLY, who, NULL) ==
                ((rights & 2) ? VFS_SUCCESS : VFS_EPERM) &&
-           simplefs_open_as("/owned", VFS_O_RDWR, uid, gid, NULL) ==
+           simplefs_open_as("/owned", VFS_O_RDWR, who, NULL) ==
                ((rights & 6) == 6 ? VFS_SUCCESS : VFS_EPERM) &&
-           simplefs_check_exec("/owned", uid, gid) ==
+           simplefs_check_exec("/owned", who) ==
                ((rights & 1) ? VFS_SUCCESS : VFS_EPERM);
 }
 
@@ -388,25 +392,30 @@ static void check_modes(const char *image) {
     const uint32_t group = FILE_GID_MAX;
     const uint32_t other = 17;
     const uint32_t create = VFS_O_CREAT | VFS_O_WRONLY;
+    const uint64_t groups = (1ULL << 1) | (1ULL << 31) | (1ULL << 32) | (1ULL << 63);
+    const struct file_identity member = {other, 2, groups};
+    const struct file_identity nonmember = {other, 2, 1ULL << 31};
+    const struct file_identity owner_member = {owner, 2, groups};
     uint32_t before;
 
     fail_at = NO_FAULT;
     fail_forever = 0;
     require(load(image) && simplefs_mount(&device) == VFS_SUCCESS &&
             file_mode_is("/a", 0, 0, 0755) &&
-            simplefs_check_exec("/a", other, group) == VFS_SUCCESS &&
-            simplefs_open_as("/a", VFS_O_WRONLY, other, 0, NULL) == VFS_EPERM,
+            simplefs_check_exec("/a", identity(other, group)) == VFS_SUCCESS &&
+            simplefs_open_as("/a", VFS_O_WRONLY, identity(other, 0), NULL) == VFS_EPERM,
             name, 0, "legacy file defaults");
     /* Old tagged files have no GID. Two zeroes never confer group rights. */
-    require(simplefs_open_as("/oldmode", create, owner, 0, NULL) == VFS_SUCCESS &&
+    require(simplefs_open_as("/oldmode", create, identity(owner, 0), NULL) == VFS_SUCCESS &&
             simplefs_chmod("/oldmode", 0670, owner) == VFS_SUCCESS &&
             simplefs_mount(&device) == VFS_SUCCESS &&
             file_mode_is("/oldmode", owner, 0, 0670) &&
-            simplefs_open_as("/oldmode", VFS_O_RDONLY, other, 0, NULL) == VFS_EPERM &&
-            simplefs_check_exec("/oldmode", other, 0) == VFS_EPERM &&
+            simplefs_open_as("/oldmode", VFS_O_RDONLY, identity(other, 0), NULL) == VFS_EPERM &&
+            simplefs_check_exec("/oldmode", identity(other, 0)) == VFS_EPERM &&
+            simplefs_open_as("/oldmode", VFS_O_RDONLY, member, NULL) == VFS_EPERM &&
             simplefs_unlink("/oldmode") == VFS_SUCCESS,
             name, 0, "group zero granted access");
-    require(simplefs_open_as("/owned", create, owner, group, NULL) == VFS_SUCCESS &&
+    require(simplefs_open_as("/owned", create, identity(owner, group), NULL) == VFS_SUCCESS &&
             file_mode_is("/owned", owner, group, 0644) &&
             simplefs_write("/owned", 0, "old", 3) == 3,
             name, 0, "creator or default mode");
@@ -414,27 +423,47 @@ static void check_modes(const char *image) {
     for (uint32_t mode = 0; mode <= 0777; mode++) {
         require(simplefs_chmod("/owned", mode, owner) == VFS_SUCCESS &&
                 file_mode_is("/owned", owner, group, mode) &&
-                check_access(owner, group, mode >> 6) &&
-                check_access(owner, 0, mode >> 6) &&
-                check_access(other, group, (mode >> 3) & 7) &&
-                check_access(other, 1, mode & 7) &&
-                check_access(other, 0, mode & 7) && check_access(0, group, 7),
+                check_access(identity(owner, group), mode >> 6) &&
+                check_access(identity(owner, 0), mode >> 6) &&
+                check_access(identity(other, group), (mode >> 3) & 7) &&
+                check_access(member, (mode >> 3) & 7) &&
+                check_access(nonmember, mode & 7) &&
+                check_access(owner_member, mode >> 6) &&
+                check_access(identity(other, 1), mode & 7) &&
+                check_access(identity(other, 0), mode & 7) &&
+                check_access(identity(0, group), 7),
                 name, mode, "unexpected access rights");
     }
-    require(simplefs_chmod("/owned", 0600, 0) == VFS_SUCCESS,
+    /* The destination needs a different group than the source. */
+    require(simplefs_open_as("/target", create, identity(owner, 1), NULL) == VFS_SUCCESS &&
+            simplefs_chmod("/target", 0020, owner) == VFS_SUCCESS &&
+            simplefs_chmod("/owned", 0040, owner) == VFS_SUCCESS &&
+            simplefs_copyfile_as("/owned", "/target", member) == VFS_SUCCESS &&
+            file_mode_is("/target", owner, 1, 0020) &&
+            simplefs_copyfile_as("/owned", "/new", member) == VFS_SUCCESS &&
+            file_mode_is("/new", other, 2, 0644) &&
+            simplefs_unlink("/new") == VFS_SUCCESS,
+            name, 0, "supplementary copy rights and destination IDs");
+    before = writes;
+    require(simplefs_copyfile_as("/owned", "/target", identity(other, 1)) == VFS_EPERM &&
+            simplefs_copyfile_as("/owned", "/target", identity(other, group)) == VFS_EPERM &&
+            simplefs_open_as("/owned", create | VFS_O_TRUNC, member, NULL) == VFS_EPERM &&
+            writes == before, name, 0, "copy or truncate ignored a missing permission");
+    require(simplefs_unlink("/target") == VFS_SUCCESS &&
+            simplefs_chmod("/owned", 0600, 0) == VFS_SUCCESS,
             name, 0, "root chmod");
     before = writes;
-    require(simplefs_open_as("/bad", create, owner + 1, 0, NULL) == VFS_EINVAL &&
-            simplefs_open_as("/bad", create, owner, group + 1, NULL) == VFS_EINVAL &&
-            simplefs_check_exec("/owned", owner, group + 1) == VFS_EINVAL &&
-            simplefs_copyfile_as("/a", "/new", owner, group + 1) == VFS_EINVAL &&
+    require(simplefs_open_as("/bad", create, identity(owner + 1, 0), NULL) == VFS_EINVAL &&
+            simplefs_open_as("/bad", create, identity(owner, group + 1), NULL) == VFS_EINVAL &&
+            simplefs_check_exec("/owned", identity(owner, group + 1)) == VFS_EINVAL &&
+            simplefs_copyfile_as("/a", "/new", identity(owner, group + 1)) == VFS_EINVAL &&
             simplefs_chmod("/owned", 01000, owner) == VFS_EINVAL &&
             simplefs_chmod("/owned", 0777, other) == VFS_EPERM &&
             simplefs_unlink_as("/owned", other) == VFS_EPERM &&
-            simplefs_open_as("/owned", create | VFS_O_TRUNC, other, group, NULL) ==
+            simplefs_open_as("/owned", create | VFS_O_TRUNC, identity(other, group), NULL) ==
                 VFS_EPERM &&
-            simplefs_copyfile_as("/owned", "/new", other, group) == VFS_EPERM &&
-            simplefs_copyfile_as("/a", "/owned", other, group) == VFS_EPERM &&
+            simplefs_copyfile_as("/owned", "/new", identity(other, group)) == VFS_EPERM &&
+            simplefs_copyfile_as("/a", "/owned", identity(other, group)) == VFS_EPERM &&
             writes == before,
             name, 0, "refused operation changed the disk");
 
@@ -444,12 +473,12 @@ static void check_modes(const char *image) {
     fail_at = NO_FAULT;
     require(simplefs_mount(&device) == VFS_SUCCESS &&
             file_mode_is("/owned", owner, group, 0600) &&
-            check_access(other, group, 0),
+            check_access(identity(other, group), 0),
             name, 0, "failed chmod changed permissions on remount");
 
-    require(simplefs_copyfile_as("/a", "/copy", other, 1) == VFS_SUCCESS &&
+    require(simplefs_copyfile_as("/a", "/copy", identity(other, 1)) == VFS_SUCCESS &&
             simplefs_chmod("/owned", 0602, owner) == VFS_SUCCESS &&
-            simplefs_copyfile_as("/copy", "/owned", other, 1) == VFS_SUCCESS &&
+            simplefs_copyfile_as("/copy", "/owned", identity(other, 1)) == VFS_SUCCESS &&
             simplefs_mount(&device) == VFS_SUCCESS &&
             file_mode_is("/copy", other, 1, 0644) &&
             file_mode_is("/owned", owner, group, 0602),
@@ -457,7 +486,8 @@ static void check_modes(const char *image) {
     require(simplefs_unlink_as("/owned", owner) == VFS_SUCCESS &&
             simplefs_unlink("/copy") == VFS_SUCCESS,
             name, 0, "owner or root cannot unlink");
-    puts("[PASS] all 512 modes for owner, group, other and root, legacy files and failed chmod");
+    puts("[PASS] all 512 modes for owner, primary and supplementary groups, "
+         "other and root, legacy files and failed chmod");
 }
 
 /* Set up two durable files with free sectors after /old. */
@@ -613,7 +643,7 @@ static void check_durable_returns(void) {
 
     write_back = 1;
     prepare_disk(6);
-    require(simplefs_open_as("/fresh", VFS_O_CREAT, 42, 7, NULL) == VFS_SUCCESS &&
+    require(simplefs_open_as("/fresh", VFS_O_CREAT, identity(42, 7), NULL) == VFS_SUCCESS &&
             cold_mount() && file_mode_is("/fresh", 42, 7, 0644),
             name, 0, "new file lost");
     require(simplefs_chmod("/fresh", 0640, 42) == VFS_SUCCESS &&

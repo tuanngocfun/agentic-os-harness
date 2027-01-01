@@ -27,9 +27,9 @@ struct simplefs_file_info {
 int simplefs_format(struct block_device *dev);
 int simplefs_mount(struct block_device *dev);
 int simplefs_open(const char *path, uint32_t flags, struct simplefs_file_info *out);
-int simplefs_open_as(const char *path, uint32_t flags, uint32_t uid,
-                     uint32_t gid, struct simplefs_file_info *out);
-int simplefs_check_exec(const char *path, uint32_t uid, uint32_t gid);
+int simplefs_open_as(const char *path, uint32_t flags,
+                     struct file_identity who, struct simplefs_file_info *out);
+int simplefs_check_exec(const char *path, struct file_identity who);
 int simplefs_chmod(const char *path, uint32_t mode, uint32_t uid);
 int simplefs_read(const char *path, uint32_t offset, void *buffer, uint32_t count);
 int simplefs_write(const char *path, uint32_t offset, const void *buffer, uint32_t count);
@@ -38,7 +38,7 @@ int simplefs_unlink_as(const char *path, uint32_t uid);
 /* Copy into a fresh extent and publish it with one directory write. */
 int simplefs_copyfile(const char *source, const char *target);
 int simplefs_copyfile_as(const char *source, const char *target,
-                         uint32_t uid, uint32_t gid);
+                         struct file_identity who);
 /* Directory slot `index`; an unused slot succeeds with an empty name. */
 int simplefs_entry_at(uint32_t index, char *name_out,
                       struct simplefs_file_info *out);

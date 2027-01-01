@@ -348,6 +348,62 @@ static void test_credentials(void) {
     check("remove private file", unlink("/ut.perm") == 0);
 }
 
+static void test_supplementary_groups(void) {
+    const uint32_t chosen[] = {63, 1, 32, 31};
+    const uint32_t sorted[] = {1, 31, 32, 63};
+    uint32_t input[FILE_GID_MAX];
+    uint32_t output[FILE_GID_MAX];
+    uint32_t status = 1;
+
+    for (uint32_t i = 0; i < FILE_GID_MAX; i++) {
+        input[i] = FILE_GID_MAX - i;
+    }
+    int ok = getgroups(0, NULL) == 0 && setgroups(FILE_GID_MAX, input) == 0 &&
+             getgroups(0, NULL) == (int)FILE_GID_MAX &&
+             getgroups(FILE_GID_MAX, output) == (int)FILE_GID_MAX;
+    for (uint32_t i = 0; ok && i < FILE_GID_MAX; i++) {
+        ok = output[i] == i + 1;
+    }
+    check("all supplementary groups round trip", ok);
+
+    output[0] = 0;
+    output[4] = 99;
+    check("bounded group query", setgroups(4, chosen) == 0 &&
+          getgroups(0, NULL) == 4 && is_error(getgroups(3, output), SYSCALL_EINVAL) &&
+          output[0] == 0 && is_error(getgroups(4, NULL), SYSCALL_EFAULT) &&
+          getgroups(FILE_GID_MAX, output) == 4 && !memcmp(output, sorted, sizeof(sorted)) &&
+          output[4] == 99 && getgid() == 0);
+
+    const uint32_t bad[] = {0, 7, FILE_GID_MAX + 1, UINT32_MAX};
+    input[0] = 7;
+    ok = is_error(setgroups(UINT32_MAX, input), SYSCALL_EINVAL) &&
+         is_error(setgroups(FILE_GID_MAX + 1, input), SYSCALL_EINVAL) &&
+         is_error(setgroups(1, NULL), SYSCALL_EFAULT);
+    for (uint32_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        input[1] = bad[i];
+        ok &= is_error(setgroups(2, input), SYSCALL_EINVAL);
+    }
+    check("bad groups leave credentials unchanged",
+          ok && getgroups(4, output) == 4 && !memcmp(output, sorted, sizeof(sorted)));
+
+    int child = fork();
+    if (child == 0) {
+        if (getgroups(4, output) != 4 || memcmp(output, sorted, sizeof(sorted)) ||
+            setgroups(1, input) || setgid(5) || setuid(51)) {
+            exit(1);
+        }
+        exit(is_error(setgroups(0, NULL), SYSCALL_EPERM) &&
+             is_error(setgroups(4, chosen), SYSCALL_EPERM) &&
+             getgroups(1, output) == 1 && output[0] == 7 && getgid() == 5 ? 0 : 2);
+    }
+    check("only root can replace or clear groups",
+          child > 0 && waitpid(child, &status, 0) == child && status == 0 &&
+          getgroups(4, output) == 4 && !memcmp(output, sorted, sizeof(sorted)) &&
+          getgid() == 0);
+    check("root clears supplementary groups",
+          setgroups(0, NULL) == 0 && getgroups(0, NULL) == 0);
+}
+
 /* A job in the background must not take what is typed at the shell. */
 static void test_background_input(void) {
     uint32_t status = 1;
@@ -1342,6 +1398,7 @@ int main(int argc, char **argv) {
     test_descriptors();
     test_descriptor_limits();
     test_credentials();
+    test_supplementary_groups();
     test_background_input();
     test_pipe_stream();
     test_pipe_readers();

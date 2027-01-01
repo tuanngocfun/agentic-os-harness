@@ -280,6 +280,7 @@ static void process_reset_identity(struct process *proc) {
     proc->wake_tick = 0;
     proc->uid = 0;
     proc->gid = 0;
+    proc->supplementary_groups = 0;
     proc->pgid = 0;
     proc->is_protected = 0;
     proc->controls_terminal = 0;
@@ -531,6 +532,7 @@ struct process *process_fork(struct process *parent,
     child->stack_limit = parent->stack_limit;
     child->uid = parent->uid;
     child->gid = parent->gid;
+    child->supplementary_groups = parent->supplementary_groups;
     child->pgid = parent->pgid;
     memcpy(child->name, parent->name, sizeof(child->name));
     child->next = NULL;

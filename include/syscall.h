@@ -66,6 +66,8 @@ struct process *process_spawn_kernel(const char *path);
 #define SYS_AIO_READ_START  48
 #define SYS_AIO_READ_RESULT 49
 #define SYS_AIO_READ_CANCEL 50
+#define SYS_GETGROUPS 51
+#define SYS_SETGROUPS 52
 #define SYS_UDP_NODE  56
 #define SYS_UDP_BIND  57
 #define SYS_UDP_SEND  58

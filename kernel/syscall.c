@@ -346,6 +346,10 @@ struct process *process_spawn_kernel(const char *path) {
     return proc;
 }
 
+static struct file_identity file_identity_of(const struct process *proc) {
+    return (struct file_identity){proc->uid, proc->gid, proc->supplementary_groups};
+}
+
 static uint32_t syscall_exec(uint32_t path_ptr,
                              uint32_t argv_ptr,
                              uint32_t envp_ptr,
@@ -387,7 +391,7 @@ static uint32_t syscall_exec(uint32_t path_ptr,
     }
     if (status == SYSCALL_SUCCESS) {
         status = syscall_from_vfs_status(
-            vfs_check_exec(kernel_path, current->uid, current->gid));
+            vfs_check_exec(kernel_path, file_identity_of(current)));
     }
     if (status == SYSCALL_SUCCESS) {
         status = exec_load_image(kernel_path, vectors, &image);
@@ -455,7 +459,7 @@ static uint32_t syscall_open(uint32_t path_ptr, uint32_t flags, uint32_t caller_
     if (status < 0) {
         return syscall_from_vfs_status(status);
     }
-    status = vfs_open_as(path, vfs_flags, current->uid, current->gid);
+    status = vfs_open_as(path, vfs_flags, file_identity_of(current));
     if (status < 0) {
         return syscall_from_vfs_status(status);
     }
@@ -672,7 +676,7 @@ static uint32_t syscall_readdir(uint32_t index, uint32_t entry_ptr) {
 }
 
 static uint32_t syscall_copyfile(uint32_t source_ptr, uint32_t target_ptr,
-                                 uint32_t uid, uint32_t gid) {
+                                 struct file_identity who) {
     char source[VFS_MAX_PATH];
     char target[VFS_MAX_PATH];
 
@@ -680,7 +684,7 @@ static uint32_t syscall_copyfile(uint32_t source_ptr, uint32_t target_ptr,
         syscall_copy_user_string(target, target_ptr, sizeof(target)) != VFS_SUCCESS) {
         return SYSCALL_EFAULT;
     }
-    return syscall_from_vfs_status(vfs_copyfile_as(source, target, uid, gid));
+    return syscall_from_vfs_status(vfs_copyfile_as(source, target, who));
 }
 
 static uint32_t syscall_unlink(uint32_t path_ptr, uint32_t uid) {
@@ -930,6 +934,57 @@ static uint32_t syscall_sigprocmask(struct process *proc, uint32_t how,
     return SYSCALL_SUCCESS;
 }
 
+static uint32_t syscall_getgroups(const struct process *proc, uint32_t capacity,
+                                  uint32_t address) {
+    uint32_t groups[FILE_GID_MAX];
+    uint32_t count = 0;
+
+    /* A zero capacity is a count query. Never copy beyond the actual list. */
+    for (uint32_t gid = 1; gid <= FILE_GID_MAX; gid++) {
+        if (proc->supplementary_groups & (1ULL << gid)) {
+            groups[count++] = gid;
+        }
+    }
+    if (!capacity || !count) {
+        return count;
+    }
+    if (capacity < count) {
+        return SYSCALL_EINVAL;
+    }
+    int status = copy_to_user(address, groups, count * sizeof(groups[0]));
+    if (status != UACCESS_SUCCESS) {
+        return status == UACCESS_ENOMEM ? SYSCALL_ENOMEM : SYSCALL_EFAULT;
+    }
+    return count;
+}
+
+static uint32_t syscall_setgroups(struct process *proc, uint32_t count,
+                                  uint32_t address) {
+    uint32_t groups[FILE_GID_MAX];
+    uint64_t mask = 0;
+
+    if (proc->uid != 0) {
+        return SYSCALL_EPERM;
+    }
+    if (count > FILE_GID_MAX) {
+        return SYSCALL_EINVAL;
+    }
+    if (count && copy_from_user(groups, address, count * sizeof(groups[0])) !=
+                 UACCESS_SUCCESS) {
+        return SYSCALL_EFAULT;
+    }
+    /* Validate the complete replacement before changing any memberships. */
+    for (uint32_t i = 0; i < count; i++) {
+        uint32_t gid = groups[i];
+        if (!gid || gid > FILE_GID_MAX || (mask & (1ULL << gid))) {
+            return SYSCALL_EINVAL;
+        }
+        mask |= 1ULL << gid;
+    }
+    proc->supplementary_groups = mask;
+    return SYSCALL_SUCCESS;
+}
+
 /* System calls the shell and its programs rely on. Ring 3 is checked already. */
 static uint32_t syscall_userland(uint32_t syscall_num, uint32_t arg1,
                                  uint32_t arg2, uint32_t arg3,
@@ -987,7 +1042,7 @@ static uint32_t syscall_userland(uint32_t syscall_num, uint32_t arg1,
         case SYS_UNLINK:
             return syscall_unlink(arg1, current->uid);
         case SYS_COPYFILE:
-            return syscall_copyfile(arg1, arg2, current->uid, current->gid);
+            return syscall_copyfile(arg1, arg2, file_identity_of(current));
         case SYS_AIO_READ_START:
             return syscall_aio_start(current, (int)arg1, arg2, arg3);
         case SYS_AIO_READ_RESULT:
@@ -1002,6 +1057,10 @@ static uint32_t syscall_userland(uint32_t syscall_num, uint32_t arg1,
             return syscall_poll(current, arg1, arg2, (int32_t)arg3, control);
         case SYS_CHMOD:
             return syscall_chmod(arg1, arg2, current->uid);
+        case SYS_GETGROUPS:
+            return syscall_getgroups(current, arg1, arg2);
+        case SYS_SETGROUPS:
+            return syscall_setgroups(current, arg1, arg2);
         case SYS_GETGID:
             return current->gid;
         case SYS_SETGID:
@@ -1823,6 +1882,8 @@ static uint32_t syscall_handle(uint32_t syscall_num,
         case SYS_SETUID:
         case SYS_GETGID:
         case SYS_SETGID:
+        case SYS_GETGROUPS:
+        case SYS_SETGROUPS:
         case SYS_SLEEP:
         case SYS_YIELD:
         case SYS_PROCINFO:

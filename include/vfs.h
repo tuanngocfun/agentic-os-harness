@@ -42,8 +42,8 @@ int vfs_format(void);
 int vfs_mount(void);
 /* The unqualified calls run as root. Pass user credentials for user paths. */
 int vfs_open(const char *path, uint32_t flags);
-int vfs_open_as(const char *path, uint32_t flags, uint32_t uid, uint32_t gid);
-int vfs_check_exec(const char *path, uint32_t uid, uint32_t gid);
+int vfs_open_as(const char *path, uint32_t flags, struct file_identity who);
+int vfs_check_exec(const char *path, struct file_identity who);
 int vfs_chmod(const char *path, uint32_t mode, uint32_t uid);
 /* Positional read. No descriptor or user address is retained. */
 struct vfs_read_request {
@@ -67,7 +67,7 @@ int vfs_unlink_as(const char *path, uint32_t uid);
 /* Replacing a file in use would redirect descriptors tracked by path. */
 int vfs_copyfile(const char *source, const char *target);
 int vfs_copyfile_as(const char *source, const char *target,
-                    uint32_t uid, uint32_t gid);
+                    struct file_identity who);
 /* Directory slot `index`; ENOENT marks the end, an empty name an unused slot. */
 int vfs_readdir(uint32_t index, char *name_out, struct vfs_stat *out);
 void vfs_usage(uint32_t *total_sectors, uint32_t *free_sectors);

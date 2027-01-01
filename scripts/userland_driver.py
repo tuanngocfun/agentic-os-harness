@@ -251,6 +251,10 @@ def scenario_main(machine):
                  "hangup cannot appear as a timeout on an infinite wait",
                  "poll wakes for the second descriptor before the deadline",
                  "dropped uid and same-user signal", "group range",
+                 "all supplementary groups round trip", "bounded group query",
+                 "bad groups leave credentials unchanged",
+                 "only root can replace or clear groups",
+                 "root clears supplementary groups",
                  "masked signals coalesce",
                  "interrupted wait poll and sleep preserve child status",
                  "masked child stays blocked and caught signal interrupts read",
@@ -612,7 +616,9 @@ def check_permissions(machine):
 
 
 def check_groups(machine):
-    for spec in ("42:", ":1", "42:1:2", "42:-1", "42:64", "42:4294967296"):
+    for spec in ("42:", ":1", "42:1:2", "42:-1", "42:64", "42:4294967296",
+                 "42,1", "42:1,", "42:1,,2", "42:1,0", "42:1,-1", "42:1,64",
+                 "42:1,4294967296", "42:1,1", "42:1,2,02"):
         text = machine.run(f"runas {spec} id")
         expect(f"runas rejects {spec}", text.startswith("usage:"), text)
     expect_equal("maximum uid and group",
@@ -621,6 +627,14 @@ def check_groups(machine):
                  machine.run("runas 42:0 id"), "uid=42\n")
     expect_equal("plain runas clears the invoking root group",
                  machine.run("runas 0:63 runas 42 id"), "uid=42\n")
+
+    all_groups = ",".join(map(str, range(1, 64)))
+    expect_equal("runas and id accept every supplementary group",
+                 machine.run(f"runas 42:0,{all_groups} id"), f"uid=42 groups={all_groups}\n")
+    expect_equal("root drops inherited supplementary groups",
+                 machine.run("runas 0:2,63,1 runas 42 id"), "uid=42\n")
+    expect_equal("root replaces inherited supplementary groups",
+                 machine.run("runas 0:2,63,1 runas 42:0,7 id"), "uid=42 groups=7\n")
 
     machine.send(b"runas 42:63 sh\r")
     machine.read_until(BANNER, 10)
@@ -653,6 +667,32 @@ def check_groups(machine):
            machine.run("ls"))
     expect_equal("denied group write preserves the destination",
                  machine.run("cat shared"), "team\n")
+    expect_equal("supplementary member executes",
+                 machine.run("runas 43:2,63,1 groupid"), "uid=43 gid=2 groups=1,63\n")
+    expect_equal("owner cannot borrow supplementary execute permission",
+                 machine.run("runas 42:2,63 groupid"), "runas: groupid: not permitted\n")
+    expect_equal("unrelated supplementary groups cannot read",
+                 machine.run("runas 43:2,31,32 cat shared"), "cat: shared: not permitted\n")
+
+    machine.send(b"runas 43:2,63,1 sh\r")
+    machine.read_until(BANNER, 10)
+    expect_equal("supplementary groups survive fork and exec", machine.run("id"),
+                 "uid=43 gid=2 groups=1,63\n")
+    expect_equal("supplementary member opens for writing",
+                 machine.run("echo more >> shared"), "")
+    expect_equal("supplementary member copies", machine.run("cp shared mine"), "")
+    expect_equal("supplementary member reads", machine.run("cat mine"), "team\nmore\n")
+    listing = machine.run("ls -l")
+    expect("new file uses primary group",
+           re.search(r"^ *43:2 +644 +10 +mine$", listing, re.M), listing)
+    expect_equal("owner removes the copy", machine.run("rm mine"), "")
+    for command in ("chmod 777 shared", "rm shared"):
+        text = machine.run(command)
+        expect(f"supplementary membership cannot authorize {command}",
+               text.endswith(": not permitted\n"), text)
+    expect_equal("supplementary member replaces data", machine.run("cp kept.txt shared"), "")
+    expect_equal("leave supplementary shell", machine.run("exit"), "")
+    expect_equal("replacement reaches the file", machine.run("cat shared"), "one\ntwo\n")
     expect_equal("group member replaces data",
                  machine.run("runas 43:63 cp kept.txt shared"), "")
     expect_equal("root keeps its original credentials", machine.run("id"), "uid=0\n")
@@ -711,6 +751,8 @@ def scenario_second_boot(machine):
            re.search(r"^ *42:63 +660 +8 +shared$", listing, re.M), listing)
     expect_equal("group member still reads after reboot",
                  machine.run("runas 43:63 cat shared"), "one\ntwo\n")
+    expect_equal("supplementary member still reads after reboot",
+                 machine.run("runas 43:2,63 cat shared"), "one\ntwo\n")
     expect_equal("ungrouped user still refused after reboot",
                  machine.run("runas 43 cat shared"), "cat: shared: not permitted\n")
     machine.run("echo from the guest > guest.txt")
@@ -863,6 +905,8 @@ def scenario_upgraded_launch(machine):
     boot(machine)
     expect_equal("upgrade keeps group read access",
                  machine.run("runas 43:1 cat team"), "keep me\n")
+    expect_equal("upgrade keeps supplementary access",
+                 machine.run("runas 43:63,1 cat team"), "keep me\n")
     expect_equal("upgrade keeps other groups out",
                  machine.run("runas 43:2 cat team"), "cat: team: not permitted\n")
     expect_equal("upgrade installs wc", machine.run("wc mine.txt"), "1 2 8\n")

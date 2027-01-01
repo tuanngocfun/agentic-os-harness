@@ -12,6 +12,14 @@
 #define FILE_GID_MAX 63u
 #define FILE_MODE_TAG 0x80000000u
 
+/* Only the primary GID is written into a new directory entry. Supplementary
+ * memberships are transient and use one bit per GID. Bit zero is unused. */
+struct file_identity {
+    uint32_t uid;
+    uint32_t gid;
+    uint64_t supplementary;
+};
+
 static inline uint32_t FILE_UID(uint32_t flags) {
     return (flags & FILE_MODE_TAG) ? (flags >> 9) & FILE_UID_MAX : 0;
 }

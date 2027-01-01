@@ -1,31 +1,55 @@
 #include "ulib.h"
 
-/* Without a group, even a grouped root shell starts the command with GID 0. */
-static int parse_identity(char *text, uint32_t *uid, uint32_t *gid) {
-    char *separator = strchr(text, ':');
+/* Split temporarily so parse_uint can check the whole field for overflow.
+ * Keep the original argument intact for error messages. */
+static int parse_field(char **rest, char separator, uint32_t *value) {
+    char *field = *rest;
+    char *end = strchr(field, separator);
+    if (end) {
+        *end = '\0';
+    }
+    int valid = parse_uint(field, value);
+    if (end) {
+        *end = separator;
+    }
+    *rest = end ? end + 1 : NULL;
+    return valid;
+}
 
+static int parse_identity(char *text, uint32_t *uid, uint32_t *gid,
+                          uint32_t *groups, uint32_t *count) {
     *gid = 0;
-    if (separator) {
-        if (!parse_uint(separator + 1, gid) || *gid > FILE_GID_MAX) {
+    *count = 0;
+    if (!parse_field(&text, ':', uid) || *uid > FILE_UID_MAX) {
+        return 0;
+    }
+    if (text && (!parse_field(&text, ',', gid) || *gid > FILE_GID_MAX)) {
+        return 0;
+    }
+    uint64_t seen = 1ULL << *gid;
+    while (text) {
+        uint32_t group;
+        if (!parse_field(&text, ',', &group) || !group || group > FILE_GID_MAX ||
+            (seen & (1ULL << group))) {
             return 0;
         }
-        *separator = '\0';
+        seen |= 1ULL << group;
+        groups[(*count)++] = group;
     }
-    int valid = parse_uint(text, uid) && *uid <= FILE_UID_MAX;
-    if (separator) {
-        *separator = ':';
-    }
-    return valid;
+    return 1;
 }
 
 int main(int argc, char **argv) {
     uint32_t uid;
     uint32_t gid;
+    uint32_t groups[FILE_GID_MAX];
+    uint32_t count;
     char path[64];
     int error;
 
-    if (argc < 3 || !parse_identity(argv[1], &uid, &gid) || !argv[2][0]) {
-        fprintf(STDERR, "usage: runas UID[:GID] COMMAND [ARG...]\n");
+    if (argc < 3 || !parse_identity(argv[1], &uid, &gid, groups, &count) ||
+        !argv[2][0]) {
+        fprintf(STDERR, "usage: runas UID[:GID[,GID...]] COMMAND [ARG...]\n");
         return 1;
     }
     if (!make_path(argv[2], path, sizeof(path))) {
@@ -33,8 +57,15 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    /* Set the group before dropping UID 0. Never exec on a partial change. */
-    error = getgid();
+    /* Replace inherited memberships, including when no list was supplied.
+     * Complete both group changes before giving up UID 0. */
+    error = getgroups(0, NULL);
+    if (error >= 0 && (error || count)) {
+        error = setgroups(count, groups);
+    }
+    if (error >= 0) {
+        error = getgid();
+    }
     if (error >= 0 && (uint32_t)error != gid) {
         error = setgid(gid);
     }

@@ -37,6 +37,10 @@ int getuid(void);
 int getgid(void);
 /* UID 0 may set a primary group (1..63) or select no group (0). */
 int setgid(uint32_t gid);
+/* Sorted supplementary GIDs. Capacity 0 queries the count. */
+int getgroups(uint32_t capacity, uint32_t *groups);
+/* UID 0 may replace the list with distinct IDs 1..63. Count 0 clears it. */
+int setgroups(uint32_t count, const uint32_t *groups);
 /* Only uid 0 can change identity. Dropping privileges is irreversible. */
 int setuid(uint32_t uid);
 int kill(int pid, int signal);
