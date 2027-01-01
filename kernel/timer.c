@@ -46,5 +46,5 @@ uint32_t timer_get_ticks(void) {
 }
 
 uint32_t timer_get_seconds(void) {
-    return timer_ticks / 100;
+    return timer_ticks / TIMER_HZ;
 }

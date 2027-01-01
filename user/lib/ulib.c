@@ -120,6 +120,10 @@ int tcsetpgrp(int pgid) {
     return syscall3(SYS_TCSETPGRP, (uint32_t)pgid, 0, 0);
 }
 
+int alarm(uint32_t seconds) {
+    return syscall3(SYS_ALARM, seconds, 0, 0);
+}
+
 int sleep_ms(uint32_t milliseconds) {
     return syscall3(SYS_SLEEP, milliseconds, 0, 0);
 }

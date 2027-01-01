@@ -206,6 +206,16 @@ def scenario_main(machine):
            "OS v" in machine.run("cat version.txt"))
     machine.run("rm version.txt")
 
+    for sender in ("kill -USR1", "/kill -12", "kill -SIGALRM"):
+        job = machine.run("sleep 60000 &")
+        match = re.fullmatch(r"\[(\d+)\]\n", job)
+        expect("start a signal target", match, job)
+        pid = match.group(1)
+        expect_equal("unsupported signal leaves the job alive",
+                     machine.run(f"kill -SEGV {pid}"), "usage: kill [-SIGNAL] PID...\n")
+        expect_equal(f"{sender} ends a sleeping job", machine.run(f"{sender} {pid}"),
+                     f"[{pid}] done\n")
+
     check_shell_restart(machine)
     check_terminal_handover(machine)
     check_shell_input(machine)
@@ -263,6 +273,12 @@ def scenario_main(machine):
                  "only a controller launches a foreground job",
                  "blocked reader loses access on group change",
                  "masked signals coalesce",
+                 "user signals block and coalesce independently",
+                 "user signal delivery respects UID",
+                 "alarm range replace and cancel",
+                 "masked alarm stays pending while canceled parent stays quiet",
+                 "alarm interrupts a blocked poll once",
+                 "fork clears alarm and exec preserves it with default action",
                  "interrupted wait poll and sleep preserve child status",
                  "masked child stays blocked and caught signal interrupts read",
                  "exec resets caught signals and retains mask pending and ignore",
@@ -511,7 +527,7 @@ def check_failed_launches(machine):
            len(listing) == MAX_PROCESSES and (pid, "sleep") in listing, listing)
     init = next(p for p, name in listing if name == "init")
     expect_equal("kill requires a target even after -9", machine.run("kill -9"),
-                 "usage: kill [-9] PID...\n")
+                 "usage: kill [-SIGNAL] PID...\n")
     expect_equal("kill checks targets at capacity",
                  machine.run(f"kill xyz 4294967296 0 {init}"),
                  "kill: xyz: invalid argument\n"
@@ -541,7 +557,7 @@ def check_failed_launches(machine):
                " ps\n" in listing and " sh\n" in listing, listing)
     for command in ("kill -9 | cat", "/kill -9"):
         expect_equal(f"{command!r} still runs the kill program",
-                     machine.run(command), "usage: kill [-9] PID...\n")
+                     machine.run(command), "usage: kill [-SIGNAL] PID...\n")
 
 
 def check_failed_copy(machine):

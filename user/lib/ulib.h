@@ -48,7 +48,7 @@ int setgroups(uint32_t count, const uint32_t *groups);
 int setuid(uint32_t uid);
 int kill(int pid, int signal);
 
-/* SIGINT, SIGTERM and SIGCHLD. A caught signal interrupts a blocking call
+/* SIGINT, SIGTERM, SIGCHLD, SIGUSR1, SIGUSR2 and SIGALRM. A handler interrupts a call
  * with EINTR. Another handler runs only after the first one returns. */
 typedef void (*sighandler_t)(int);
 typedef uint32_t sigset_t;
@@ -61,6 +61,9 @@ int sigprocmask(int how, const sigset_t *set, sigset_t *oldset);
 sigset_t sigpending_mask(void);
 int setpgid(int pid, int pgid);
 int tcsetpgrp(int pgid);
+/* One SIGALRM after this many seconds, or cancel with zero. Returns the
+ * previous time left rounded up to whole seconds. Replaces any old alarm. */
+int alarm(uint32_t seconds);
 int sleep_ms(uint32_t milliseconds);
 int yield(void);
 

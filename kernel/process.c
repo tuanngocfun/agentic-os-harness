@@ -527,7 +527,7 @@ struct process *process_fork(struct process *parent,
     child->block_reason = BLOCK_NONE;
     child->blocked_fd = -1;
     /* A fork inside a handler must be able to return in both processes.
-     * Pending signals and the cause of death are not inherited. */
+     * The alarm, pending signals and cause of death stay cleared. */
     child->signals = parent->signals;
     child->heap_start = parent->heap_start;
     child->heap_end = parent->heap_end;
@@ -749,6 +749,7 @@ void process_mark_exit(struct process *proc, uint32_t exit_code) {
         proc->exit_code = exit_code & 0xFFu;
     }
     proc->exited = 1;
+    proc->alarm_ticks = 0;
     process_fd_close_all(proc);
     proc->state = PROCESS_ZOMBIE;
     proc->block_reason = BLOCK_NONE;
@@ -796,8 +797,8 @@ void process_mark_exit(struct process *proc, uint32_t exit_code) {
 }
 
 void process_mark_signal_exit(struct process *proc, uint32_t signum) {
-    if (!proc || (signum != SIGKILL && signum != SIGTERM &&
-                  signum != SIGINT)) {
+    if (!proc || signum >= NSIG || signum == SIGCHLD ||
+        (signum != SIGKILL && !(SIG_MASKABLE & (1u << signum)))) {
         return;
     }
     proc->pending_signals &= ~(1u << signum);
@@ -932,6 +933,11 @@ void process_wake_sleepers(uint32_t now) {
     for (int i = 0; i < MAX_PROCESSES; i++) {
         struct process *proc = &process_table[i];
 
+        /* Count elapsed PIT ticks even when runnable. The alarm can span
+         * a wrap of the global tick counter. Disarm before signal delivery. */
+        if (proc->alarm_ticks && --proc->alarm_ticks == 0) {
+            (void)process_send_signal(proc, SIGALRM);
+        }
         if (proc->state != PROCESS_BLOCKED) {
             continue;
         }
@@ -1067,6 +1073,7 @@ void process_signal_init(struct process *proc) {
         return;
     }
     memset(&proc->signals, 0, sizeof(proc->signals));
+    proc->alarm_ticks = 0;
     proc->pending_signals = 0;
     proc->killed_by_signal = 0;
 }
@@ -1077,6 +1084,9 @@ static struct signal_action *signal_action_for(struct process *proc,
         case SIGINT:  return &proc->signals.actions[0];
         case SIGTERM: return &proc->signals.actions[1];
         case SIGCHLD: return &proc->signals.actions[2];
+        case SIGUSR1: return &proc->signals.actions[3];
+        case SIGUSR2: return &proc->signals.actions[4];
+        case SIGALRM: return &proc->signals.actions[5];
         default: return NULL;
     }
 }
@@ -1247,7 +1257,9 @@ static int start_signal_handler(struct process *proc, struct interrupt_frame *fr
 }
 
 uint32_t process_deliver_signals(uint32_t frame_esp) {
-    static const uint32_t priority[] = {SIGKILL, SIGTERM, SIGINT, SIGCHLD};
+    static const uint32_t priority[] = {
+        SIGKILL, SIGTERM, SIGINT, SIGALRM, SIGUSR1, SIGUSR2, SIGCHLD
+    };
 
     while (1) {
         struct process *current = process_get_current();

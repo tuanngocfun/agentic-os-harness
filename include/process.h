@@ -61,7 +61,7 @@ struct signal_action {
 
 struct signal_state {
     uint32_t mask;
-    struct signal_action actions[3]; /* SIGINT, SIGTERM and SIGCHLD */
+    struct signal_action actions[6]; /* One for each maskable signal. */
     /* Handlers are serialized. Only the kernel can edit the return frame. */
     uint32_t active;
     uint32_t saved_mask;
@@ -116,6 +116,7 @@ struct process {
 
     // Signal state
     struct signal_state signals;
+    uint32_t alarm_ticks;       // Independent of sleep, never copied by fork
     uint32_t pending_signals;   // Bitmask of pending signals (bits 0-31)
     uint32_t killed_by_signal;  // Non-zero if killed by signal (signal number)
 

@@ -2211,7 +2211,7 @@ void kernel_main(void) {
 
     gdt_init();
     idt_init();
-    timer_init(100);
+    timer_init(TIMER_HZ);
     keyboard_init();
 
     e820_init();

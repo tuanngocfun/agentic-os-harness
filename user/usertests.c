@@ -1158,6 +1158,76 @@ static void test_interrupted_waits(void) {
           signal(SIGINT, SIG_DFL) == catch_signal && ok);
 }
 
+static void test_user_signals(void) {
+    int parent = getpid();
+    int initial = caught;
+    sigset_t mask = (1u << SIGUSR1) | (1u << SIGUSR2);
+    check("user signals block and coalesce independently",
+          signal(SIGUSR1, catch_signal) == SIG_DFL &&
+          signal(SIGUSR2, catch_signal) == SIG_DFL &&
+          sigprocmask(SIG_BLOCK, &mask, NULL) == 0 &&
+          kill(parent, SIGUSR1) == 0 && kill(parent, SIGUSR2) == 0 &&
+          kill(parent, SIGUSR1) == 0 && sigpending_mask() == mask &&
+          caught == initial && sigprocmask(SIG_UNBLOCK, &mask, NULL) == 0 &&
+          sigpending_mask() == 0 && caught == initial + 2 && !signal_error);
+    uint32_t status;
+    int child = fork();
+    if (child == 0) {
+        exit(!(setuid(71) == 0 && is_error(kill(parent, SIGUSR1), SYSCALL_EPERM) &&
+               is_error(kill(parent, SIGUSR2), SYSCALL_EPERM) &&
+               is_error(kill(parent, SIGALRM), SYSCALL_EPERM) &&
+               kill(getpid(), SIGUSR2) == 0 && last_signal == SIGUSR2 &&
+               caught == initial + 3));
+    }
+    check("user signal delivery respects UID",
+          child > 0 && waitpid(child, &status, 0) == child && !status &&
+          caught == initial + 2 && signal(SIGUSR1, SIG_DFL) == catch_signal &&
+          signal(SIGUSR2, SIG_DFL) == catch_signal);
+}
+
+static void test_alarm(void) {
+    int initial = caught;
+    struct sys_sysinfo before, after;
+    uint32_t status;
+    sigset_t bit = 1u << SIGALRM;
+    check("alarm range replace and cancel",
+          signal(SIGALRM, catch_signal) == SIG_DFL && alarm(42949672) == 0 &&
+          is_error(alarm(42949673), SYSCALL_EINVAL) &&
+          alarm(1) == 42949672 && alarm(0) == 1 && alarm(0) == 0);
+    /* A canceled timer in the parent must stay quiet while the child waits. */
+    int child = fork();
+    if (child == 0) {
+        int ok = sigprocmask(SIG_BLOCK, &bit, NULL) == 0 && alarm(1) == 0 &&
+                 sleep_ms(1100) == 0 && caught == initial && sigpending_mask() == bit &&
+                 alarm(0) == 0 && sigprocmask(SIG_UNBLOCK, &bit, NULL) == 0 &&
+                 last_signal == SIGALRM && caught == initial + 1;
+        exit(!ok);
+    }
+    check("masked alarm stays pending while canceled parent stays quiet",
+          child > 0 && waitpid(child, &status, 0) == child && !status && caught == initial);
+
+    check("alarm interrupts a blocked poll once",
+          sysinfo(&before) == 0 && alarm(1) == 0 &&
+          is_error(poll(NULL, 0, 4000), SYSCALL_EINTR) &&
+          sysinfo(&after) == 0 && after.uptime_ticks - before.uptime_ticks >= 100 &&
+          after.uptime_ticks - before.uptime_ticks < 300 && !alarm(0) &&
+          last_signal == SIGALRM && caught == initial + 1 && !signal_error);
+
+    int armed = alarm(20);
+    child = fork();
+    if (child == 0) {
+        char *args[] = {"usertests", "alarm-exec", NULL};
+        if (alarm(1) == 0) {
+            (void)exec("/usertests", args);
+        }
+        exit(1);
+    }
+    check("fork clears alarm and exec preserves it with default action",
+          !armed && child > 0 && waitpid(child, &status, 0) == child &&
+          WIFSIGNALED(status) && WTERMSIG(status) == SIGALRM && alarm(0) > 0 &&
+          signal(SIGALRM, SIG_DFL) == catch_signal);
+}
+
 static int test_signal_console(void) {
     if (signal(SIGINT, catch_signal) != SIG_DFL) {
         return 1;
@@ -1586,6 +1656,10 @@ int main(int argc, char **argv) {
     if (argc == 2 && strcmp(argv[1], "overwrite-error") == 0) {
         return test_overwrite_error();
     }
+    if (argc == 2 && strcmp(argv[1], "alarm-exec") == 0) {
+        (void)sleep_ms(3000);
+        return 1;
+    }
     if (argc == 2 && strcmp(argv[1], "signal-exec") == 0) {
         return after_signal_exec();
     }
@@ -1627,6 +1701,8 @@ int main(int argc, char **argv) {
     test_poll_wait();
     test_signals();
     test_interrupted_waits();
+    test_user_signals();
+    test_alarm();
     test_processes();
     test_fork_limit();
     test_memory();

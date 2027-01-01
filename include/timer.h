@@ -3,6 +3,8 @@
 
 #include <stdint.h>
 
+#define TIMER_HZ 100u
+
 void timer_init(uint32_t freq);
 void timer_handler(void);
 uint32_t timer_interrupt(uint32_t interrupted_esp);

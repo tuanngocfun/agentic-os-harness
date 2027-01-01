@@ -1110,6 +1110,15 @@ static uint32_t syscall_userland(uint32_t syscall_num, uint32_t arg1,
             }
             current->uid = arg1;
             return SYSCALL_SUCCESS;
+        case SYS_ALARM: {
+            if (arg1 > UINT32_MAX / TIMER_HZ) {
+                return SYSCALL_EINVAL;
+            }
+            uint32_t previous = current->alarm_ticks;
+            current->alarm_ticks = arg1 * TIMER_HZ;
+            /* Return a partial last second as one. */
+            return previous ? 1 + (previous - 1) / TIMER_HZ : 0;
+        }
         case SYS_SLEEP:
             return syscall_sleep(current, arg1, control);
         case SYS_YIELD:
@@ -1938,6 +1947,7 @@ static uint32_t syscall_handle(uint32_t syscall_num,
         case SYS_SETGID:
         case SYS_GETGROUPS:
         case SYS_SETGROUPS:
+        case SYS_ALARM:
         case SYS_SLEEP:
         case SYS_YIELD:
         case SYS_PROCINFO:

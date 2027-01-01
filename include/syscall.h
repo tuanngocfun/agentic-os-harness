@@ -77,7 +77,8 @@ struct process *process_spawn_kernel(const char *path);
 #define SYS_UDP_RECV  59
 #define SYS_UDP_CLOSE 60
 #define SYS_FORK_JOB 61
-#define SYS_MAX     61
+#define SYS_ALARM   62
+#define SYS_MAX     62
 
 #define GFX_WIDTH  320u
 #define GFX_HEIGHT 200u
@@ -114,7 +115,10 @@ struct pollfd {
 #define SIGTRAP   5
 #define SIGFPE    8
 #define SIGKILL   9
+#define SIGUSR1  10
 #define SIGSEGV  11
+#define SIGUSR2  12
+#define SIGALRM  14
 #define SIGTERM  15
 #define SIGCHLD  17
 #define NSIG     32
@@ -123,7 +127,8 @@ struct pollfd {
 #define SIG_BLOCK   0
 #define SIG_UNBLOCK 1
 #define SIG_SETMASK 2
-#define SIG_MASKABLE ((1u << SIGINT) | (1u << SIGTERM) | (1u << SIGCHLD))
+#define SIG_MASKABLE ((1u << SIGINT) | (1u << SIGTERM) | (1u << SIGCHLD) | \
+                      (1u << SIGUSR1) | (1u << SIGUSR2) | (1u << SIGALRM))
 #define SIGNAL_DEFAULT 0u
 #define SIGNAL_IGNORE  1u
 
