@@ -41,6 +41,7 @@ echo "=== Testing User-Mode System ==="
 cp "$SOURCE_IMG" "$OS_IMG" || fail "cannot copy the image"
 qemu_runtime_preflight || exit 1
 
+python3 -B "$SCRIPTS/userland_driver_test.py" || fail "terminal output regression"
 run_scenario main
 run_scenario second-boot
 

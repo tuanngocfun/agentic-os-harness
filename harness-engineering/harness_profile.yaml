@@ -250,6 +250,7 @@ routes:
       - "kernel/power.c"
       - "scripts/userland_test.sh"
       - "scripts/userland_driver.py"
+      - "scripts/userland_driver_test.py"
       - "scripts/guest_disk.sh"
       - "scripts/guest_disk_test.sh"
       - "scripts/upgrade_test.py"

@@ -331,19 +331,39 @@ def check_shell_restart(machine):
     expect("no ignored foreground job left", listing.count(" sh\n") == 1, listing)
 
 
+def read_foreground_pair(machine, completions):
+    """Require both the terminal echo and cat's reply under one deadline."""
+    deadline = time.monotonic() + 10
+    for source in ("terminal", "cat"):
+        while True:
+            line = machine.read_until(b"\r\n", deadline - time.monotonic())
+            if line == "line\n":
+                break
+            # The shell can reap a child between reading the command and
+            # starting cat. Only the jobs launched by this test may report.
+            if line not in completions:
+                raise Failure(f"expected line from {source}, got {line!r}")
+            completions.remove(line)
+
+
 def check_terminal_handover(machine):
     """Readers get their input on a busy CPU.
 
     This cannot prove that a job owns the terminal before it reads: without the
     shell's gate the job loses that race too rarely to show up here.
     """
+    completions = set()
     for _ in range(3):
-        machine.run("crash segments &")
-    for number in range(20):
+        output = machine.run("crash segments &")
+        job = re.search(r"^\[([1-9][0-9]*)\]$", output, re.M)
+        if not job:
+            raise Failure(f"missing background job ID in {output!r}")
+        completions.add(f"[{job.group(1)}] done\n")
+    for _ in range(20):
         machine.send(b"cat\r")
         machine.read_until(b"cat\r\n", 10)
         machine.send(b"line\r")
-        machine.read_until(b"line\r\nline\r\n", 10)
+        read_foreground_pair(machine, completions)
         machine.send(b"\x04")
         machine.read_until(b"> ", 10)
     print("[PASS] 20 foreground readers got their input under load",
