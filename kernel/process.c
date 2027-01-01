@@ -162,6 +162,7 @@ void process_fd_close_on_exec(struct process *proc) {
         return;
     }
     net_close(proc->pid);
+    (void)console_graphics_close(proc);
     process_discard_read(proc);
     for (int fd = 0; fd < PROCESS_MAX_FDS; fd++) {
         if (proc->fds[fd].kind != PROCESS_FD_NONE &&
@@ -176,6 +177,7 @@ void process_fd_close_all(struct process *proc) {
         return;
     }
     net_close(proc->pid);
+    (void)console_graphics_close(proc);
     process_discard_read(proc);
     for (int fd = 0; fd < PROCESS_MAX_FDS; fd++) {
         if (proc->fds[fd].kind != PROCESS_FD_NONE) {

@@ -83,7 +83,7 @@ USERLAND_OBJ = $(BUILD_DIR)/userland.o
 KERNEL_OBJECTS = $(KERNEL_ENTRY_OBJ) $(ISR_OBJ) $(KERNEL_OBJ) $(VGA_OBJ) $(SERIAL_OBJ) $(STRING_OBJ) $(IDT_OBJ) $(KEYBOARD_OBJ) $(TIMER_OBJ) $(E820_OBJ) $(MEMORY_OBJ) $(FRAME_OBJ) $(ALLOCATOR_OBJ) $(RAMDISK_OBJ) $(SIMPLEFS_OBJ) $(VFS_OBJ) $(ELF_OBJ) $(GDT_OBJ) $(PAGING_OBJ) $(VM_OBJ) $(UACCESS_OBJ) $(TSS_OBJ) $(SYSCALL_OBJ) $(PROCESS_OBJ) $(SCHEDULER_OBJ) $(USERMODE_OBJ) $(PIPE_OBJ) $(ATA_OBJ) $(PARTITION_OBJ) $(CONSOLE_OBJ) $(POWER_OBJ) $(USERLAND_OBJ) $(BUILD_DIR)/ne2000.o $(BUILD_DIR)/net.o $(SHELL_OBJ)
 
 # Every program is user/<name>.c linked with the small runtime in user/lib.
-USER_PROGRAMS = init sh ls cat echo wc rm cp hexdump ps kill sleep free uptime crash usertests leaks id chmod runas udp
+USER_PROGRAMS = init sh ls cat echo wc rm cp hexdump ps kill sleep free uptime crash usertests leaks id chmod runas udp paint
 USER_BUILD = $(BUILD_DIR)/user
 USER_ELFS = $(addprefix $(USER_BUILD)/,$(USER_PROGRAMS))
 USER_LIB_OBJS = $(USER_BUILD)/crt0.o $(USER_BUILD)/ulib.o $(USER_BUILD)/heap.o
@@ -336,7 +336,7 @@ run-serial: guest-disk
 
 test: test-boot test-shell
 
-test-deep: test-foundations test-link test-ata-read test-user-heap test-network test-marker-surface test-syscall test-exception test-exception-div0 test-exception-gpf test-exception-pagefault test-scheduler test-paging test-memory test-usermode test-timer test-timer-preemption test-allocator test-address-space test-syscall-negative test-syscall-file test-elf-loader test-process-syscall test-process-lifecycle test-exec-args test-process-fd test-e820-frame test-ramdisk test-vfs test-scheduler-safety test-vm test-ipc test-shell-io test-userland test-simplefs test-guest-disk
+test-deep: test-foundations test-link test-ata-read test-user-heap test-network test-graphics test-marker-surface test-syscall test-exception test-exception-div0 test-exception-gpf test-exception-pagefault test-scheduler test-paging test-memory test-usermode test-timer test-timer-preemption test-allocator test-address-space test-syscall-negative test-syscall-file test-elf-loader test-process-syscall test-process-lifecycle test-exec-args test-process-fd test-e820-frame test-ramdisk test-vfs test-scheduler-safety test-vm test-ipc test-shell-io test-userland test-simplefs test-guest-disk
 
 HOST_CC ?= gcc
 
@@ -524,6 +524,10 @@ test-meta-loop: test-red-team-tooling test-red-team
 test-shell-io:
 	@$(MAKE) -B all KERNEL_DEFINES=-DENABLE_RESCUE_SHELL
 	@bash scripts/shell_io_test.sh; status=$$?; $(MAKE) -B all; exit $$status
+
+.PHONY: test-graphics
+test-graphics: $(OS_IMG)
+	@bash scripts/graphics_test.sh
 
 test-userland: $(OS_IMG)
 	@bash scripts/userland_test.sh

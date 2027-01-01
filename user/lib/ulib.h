@@ -127,6 +127,13 @@ int sysinfo(struct sys_sysinfo *info);
 int reboot(uint32_t command);
 void clear_screen(void);
 
+/* Exclusive foreground VGA. Blit tightly packed RGB332 pixels in row order.
+ * The display returns to text on close, exit, exec or foreground loss. */
+int gfx_open(void);
+int gfx_blit(uint32_t x, uint32_t y, uint32_t width, uint32_t height,
+             const uint8_t *pixels);
+int gfx_close(void);
+
 size_t strlen(const char *s);
 int strcmp(const char *a, const char *b);
 int strncmp(const char *a, const char *b, size_t n);

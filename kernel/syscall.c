@@ -767,7 +767,11 @@ static uint32_t syscall_setpgid(const struct process *current, uint32_t pid,
     if (target->is_protected) {
         return SYSCALL_EPERM;
     }
-    target->pgid = pgid ? pgid : target->pid;
+    uint32_t next = pgid ? pgid : target->pid;
+    if (next != target->pgid) {
+        (void)console_graphics_close(target);
+        target->pgid = next;
+    }
     return SYSCALL_SUCCESS;
 }
 
@@ -1031,6 +1035,26 @@ static uint32_t syscall_userland(uint32_t syscall_num, uint32_t arg1,
             current->signals.active = 0;
             /* syscall_dispatch writes this value into the resumed EAX. */
             return control->frame->eax;
+        case SYS_GFX_OPEN:
+            return console_graphics_open(current);
+        case SYS_GFX_CLOSE:
+            return console_graphics_close(current);
+        case SYS_GFX_BLIT: {
+            uint32_t x = arg1 & 0xFFFF, y = arg1 >> 16;
+            uint32_t width = arg2 & 0xFFFF, height = arg2 >> 16;
+            if (!console_graphics_owned(current)) {
+                return SYSCALL_EPERM;
+            }
+            if (!width || !height || x + width > GFX_WIDTH ||
+                y + height > GFX_HEIGHT) {
+                return SYSCALL_EINVAL;
+            }
+            if (!uaccess_readable(arg3, width * height)) {
+                return SYSCALL_EFAULT;
+            }
+            vga_blit(x, y, width, height, (const uint8_t *)arg3);
+            return SYSCALL_SUCCESS;
+        }
         case SYS_DUP2: {
             int fd = process_fd_duplicate(current, (int)arg1, (int)arg2);
             return fd < 0 ? syscall_from_vfs_status(fd) : (uint32_t)fd;
@@ -1868,6 +1892,9 @@ static uint32_t syscall_handle(uint32_t syscall_num,
         case SYS_SIGPROCMASK:
         case SYS_SIGNAL:
         case SYS_SIGRETURN:
+        case SYS_GFX_OPEN:
+        case SYS_GFX_BLIT:
+        case SYS_GFX_CLOSE:
         case SYS_DUP2:
         case SYS_LSEEK:
         case SYS_READDIR:

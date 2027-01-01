@@ -335,7 +335,7 @@ static void print_help(void) {
     printf("Available commands:\n"
            "  ls [-l] cat echo wc rm cp hexdump chmod  files\n"
            "  ps kill sleep id runas                   processes\n"
-           "  free uptime version                      system\n"
+           "  free uptime version paint                system\n"
            "  clear sync reboot poweroff exit\n"
            "Also: a | b   a < in   a > out   a >> out   a &   Ctrl-C   Ctrl-D\n"
            "Tests: usertests, crash, leaks\n");

@@ -303,6 +303,23 @@ int reboot(uint32_t command) {
     return syscall3(SYS_REBOOT, command, 0, 0);
 }
 
+int gfx_open(void) {
+    return syscall3(SYS_GFX_OPEN, 0, 0, 0);
+}
+
+int gfx_blit(uint32_t x, uint32_t y, uint32_t width, uint32_t height,
+             const uint8_t *pixels) {
+    if ((x | y | width | height) > UINT16_MAX) {
+        return SYSCALL_EINVAL;
+    }
+    return syscall3(SYS_GFX_BLIT, x | (y << 16), width | (height << 16),
+                    (uint32_t)pixels);
+}
+
+int gfx_close(void) {
+    return syscall3(SYS_GFX_CLOSE, 0, 0, 0);
+}
+
 void clear_screen(void) {
     (void)syscall3(SYS_CLEAR, 0, 0, 0);
 }

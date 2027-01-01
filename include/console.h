@@ -26,6 +26,11 @@ int console_read(void *buffer, uint32_t count);
 void console_write(const void *buffer, uint32_t count);
 void console_clear(void);
 
+struct process;
+int console_graphics_open(const struct process *proc);
+int console_graphics_owned(const struct process *proc);
+int console_graphics_close(const struct process *proc);
+
 /* Foreground process group; Ctrl-C and terminal reads are limited to it. */
 void console_set_foreground(uint32_t pgid);
 uint32_t console_get_foreground(void);

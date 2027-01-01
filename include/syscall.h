@@ -68,12 +68,18 @@ struct process *process_spawn_kernel(const char *path);
 #define SYS_AIO_READ_CANCEL 50
 #define SYS_GETGROUPS 51
 #define SYS_SETGROUPS 52
+#define SYS_GFX_OPEN  53
+#define SYS_GFX_BLIT  54
+#define SYS_GFX_CLOSE 55
 #define SYS_UDP_NODE  56
 #define SYS_UDP_BIND  57
 #define SYS_UDP_SEND  58
 #define SYS_UDP_RECV  59
 #define SYS_UDP_CLOSE 60
 #define SYS_MAX     60
+
+#define GFX_WIDTH  320u
+#define GFX_HEIGHT 200u
 
 #define AIO_READ_MAX 512u
 

@@ -224,7 +224,40 @@ void console_clear(void) {
     }
 }
 
+/* A process owns the display for at most one foreground interval. */
+static const struct process *graphics_owner;
+
+int console_graphics_open(const struct process *proc) {
+    if (!foreground_pgid || proc->pgid != foreground_pgid) {
+        return SYSCALL_EPERM;
+    }
+    if (graphics_owner) {
+        return SYSCALL_EBUSY;
+    }
+    int status = vga_begin_pixels();
+    if (status == SYSCALL_SUCCESS) {
+        graphics_owner = proc;
+    }
+    return status;
+}
+
+int console_graphics_owned(const struct process *proc) {
+    return proc && proc == graphics_owner;
+}
+
+int console_graphics_close(const struct process *proc) {
+    if (!console_graphics_owned(proc)) {
+        return SYSCALL_EPERM;
+    }
+    vga_end_pixels();
+    graphics_owner = NULL;
+    return SYSCALL_SUCCESS;
+}
+
 void console_set_foreground(uint32_t pgid) {
+    if (graphics_owner && graphics_owner->pgid != pgid) {
+        (void)console_graphics_close(graphics_owner);
+    }
     foreground_pgid = pgid;
 }
 

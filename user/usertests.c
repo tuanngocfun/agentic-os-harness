@@ -1351,7 +1351,82 @@ static void test_long_line(void) {
     (void)unlink("/ut.out");
 }
 
+/* Keep the display open across a failed exec. Successful exec must close
+ * it, even though the replacement image runs as the same PID. */
+static int test_graphics(void) {
+    uint8_t stamp[9] = {0x1C};
+    uint32_t status = 1;
+    char *args[] = {"usertests", "graphics-after", NULL};
+
+    check("exclusive foreground graphics", gfx_open() == 0 &&
+          is_error(gfx_open(), SYSCALL_EBUSY));
+    check("graphics bounds and pointers",
+          is_error(gfx_blit(0, 0, 0, 1, stamp), SYSCALL_EINVAL) &&
+          is_error(gfx_blit(65536, 0, 1, 1, stamp), SYSCALL_EINVAL) &&
+          is_error(gfx_blit(319, 0, 2, 1, stamp), SYSCALL_EINVAL) &&
+          is_error(gfx_blit(0, 199, 1, 2, stamp), SYSCALL_EINVAL) &&
+          is_error(gfx_blit(0, 0, 1, 1, NULL), SYSCALL_EFAULT) &&
+          is_error(gfx_blit(0, 0, 2, 1, (void *)0xBFFFFFFF), SYSCALL_EFAULT) &&
+          gfx_blit(317, 197, 3, 3, stamp) == 0);
+    int child = fork();
+    if (!child) {
+        exit(!(is_error(gfx_blit(0, 0, 1, 1, stamp), SYSCALL_EPERM) &&
+               is_error(gfx_close(), SYSCALL_EPERM) &&
+               is_error(gfx_open(), SYSCALL_EBUSY)));
+    }
+    check("graphics ownership stays with parent",
+          child > 0 && waitpid(child, &status, 0) == child && status == 0 &&
+          gfx_close() == 0 && is_error(gfx_close(), SYSCALL_EPERM));
+    child = fork();
+    if (!child) {
+        exit(!(gfx_open() == 0 && setpgid(0, 0) == 0 &&
+               is_error(gfx_blit(0, 0, 1, 1, stamp), SYSCALL_EPERM) &&
+               is_error(gfx_close(), SYSCALL_EPERM) &&
+               is_error(gfx_open(), SYSCALL_EPERM)));
+    }
+    check("background loses graphics",
+          child > 0 && waitpid(child, &status, 0) == child && status == 0);
+    check("failed exec keeps graphics",
+          gfx_open() == 0 && is_error(exec("/nope", args), SYSCALL_ENOENT) &&
+          gfx_blit(0, 0, 1, 1, stamp) == 0);
+    if (!failures) {
+        (void)exec("/usertests", args);
+    }
+    return 1;
+}
+
+static int test_graphics_frame(void) {
+    char key;
+    uint8_t *frame = alloc(GFX_WIDTH * GFX_HEIGHT);
+    if (!frame || gfx_open()) {
+        return 1;
+    }
+    printf("screen open\n");
+    if (read(STDIN, &key, 1) != 1) {
+        return 1;
+    }
+    for (uint32_t i = 0; i < GFX_WIDTH * GFX_HEIGHT; i++) {
+        frame[i] = (uint8_t)i;
+    }
+    if (gfx_blit(0, 0, GFX_WIDTH, GFX_HEIGHT, frame)) {
+        return 1;
+    }
+    printf("frame ready\n");
+    return read(STDIN, &key, 1) != 1;
+}
+
 int main(int argc, char **argv) {
+    if (argc == 2 && strcmp(argv[1], "graphics-frame") == 0) {
+        return test_graphics_frame();
+    }
+    if (argc == 2 && strcmp(argv[1], "graphics") == 0) {
+        return test_graphics();
+    }
+    if (argc == 2 && strcmp(argv[1], "graphics-after") == 0) {
+        check("exec releases graphics",
+              is_error(gfx_close(), SYSCALL_EPERM) && gfx_open() == 0);
+        return failures; /* Exit while still holding the display. */
+    }
     if (argc == 2 && strcmp(argv[1], "aio-exec") == 0) {
         return !is_error(aio_read_cancel(), SYSCALL_EINVAL);
     }
