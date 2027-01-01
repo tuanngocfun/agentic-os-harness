@@ -1,10 +1,11 @@
 #include "ulib.h"
 
 static int copy_out(const char *name, int fd) {
-    static char buffer[512];
+    /* Amortize directory lookups and flushes over four file sectors. */
+    char buffer[2048];
     int count;
 
-    while ((count = read(fd, buffer, sizeof(buffer))) > 0) {
+    while ((count = read(fd, buffer, fd == STDIN ? 512 : sizeof(buffer))) > 0) {
         int error = write_all(STDOUT, buffer, (uint32_t)count);
         if (error < 0) {
             /* The reader of a pipe is allowed to stop early. */

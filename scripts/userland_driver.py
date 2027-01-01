@@ -550,6 +550,8 @@ def check_failed_copy(machine):
     expect_equal("build the first copy fixture",
                  machine.run("cat" + " usertests" * 14 + " > part.tmp", 60), "")
     size = int(machine.run("wc part.tmp").split()[-1])
+    expect_equal("cat concatenates all 14 input files", size,
+                 14 * os.path.getsize("build/user/usertests"))
     repeats = (free_values(machine)[1] * 1024 + 512) // (2 * size) + 1
     # Fit every command within the exec argument limit on larger disks.
     redirect = " > big.tmp"

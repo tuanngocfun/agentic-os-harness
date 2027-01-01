@@ -24,7 +24,7 @@ for i in 1 2; do
   hashes[$i]="$QEMU_RUNTIME_BOOTED_SHA"
 done
 
-python3 -B scripts/guest_pair.py "$QEMU_RUNTIME_QEMU_PATH" "$work"
+timeout 100 python3 -B scripts/guest_pair.py "$QEMU_RUNTIME_QEMU_PATH" "$work"
 for i in 1 2; do
   select_guest "$i"
   QEMU_RUNTIME_RUN_ID="${ids[$i]}"

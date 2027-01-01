@@ -3,6 +3,8 @@
 static int fail(int status) {
     if ((uint32_t)status == SYSCALL_EBUSY) {
         fprintf(STDERR, "udp: port in use\n");
+    } else if ((uint32_t)status == SYSCALL_E2BIG) {
+        fprintf(STDERR, "udp: message exceeds %u bytes\n", UDP_MAX_DATA);
     } else if ((uint32_t)status == SYSCALL_EAGAIN) {
         fprintf(STDERR, "udp: timeout\n");
     } else {
@@ -12,7 +14,7 @@ static int fail(int status) {
 }
 
 static int transfer(struct udp_datagram *msg, int send) {
-    for (int i = 0; i < (send ? 100 : 500); i++) {
+    for (int i = 0; i < (send ? 100 : 1500); i++) {
         int status = send ? udp_send(msg) : udp_recv(msg);
         if ((uint32_t)status != SYSCALL_EAGAIN) {
             return status;

@@ -2,13 +2,14 @@
 import os
 import select
 import shutil
+import signal
 import socket
 import struct
 import sys
 import tempfile
 from pathlib import Path
 
-from userland_driver import (Machine, PROMPT, boot, expect, expect_equal,
+from userland_driver import (Machine, PROMPT, boot, end_by_signal, expect, expect_equal,
                              power_off, qemu_command)
 
 
@@ -27,8 +28,8 @@ def launch(qemu, directory, node, wire, capture):
 
 
 def interactive(a, b):
-    print("Private link. Prefix each command with 1 or 2. Ctrl-D closes both guests.")
-    print("For example, enter '2 udp echo 7000', then '1 echo hello | udp ask 2 7000'.")
+    print("Private link. Prefix commands with 1 or 2. Ctrl-D closes both guests.")
+    print("For example, enter '2 udp echo 7000', then '1 echo hello | udp ask 2 7000'.", flush=True)
     sources = {guest.process.stdout: str(i) for i, guest in enumerate((a, b), 1)}
     while sources:
         ready = select.select([sys.stdin, *sources], [], [])[0]
@@ -40,7 +41,7 @@ def interactive(a, b):
                 if line[:2] not in (b"1 ", b"2 "):
                     print("Use 1 COMMAND or 2 COMMAND.")
                     continue
-                guest = a if line[0] == 49 else b
+                guest = a if line.startswith(b"1 ") else b
                 if guest.process.stdout in sources:
                     guest.send(line[2:].rstrip(b"\n") + b"\r")
             else:
@@ -160,6 +161,7 @@ def pair(qemu, directory, test):
 
 
 if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, end_by_signal)
     if len(sys.argv) == 3:
         pair(sys.argv[1], Path(sys.argv[2]), True)
     else:
