@@ -74,6 +74,30 @@ echo "=== Testing The Guest Disk ==="
 [ -f "$OS_IMG" ] || fail "$OS_IMG not found; run make all first"
 qemu_runtime_preflight || exit 1
 
+# Exercise both the previous release's partition and the new upper bounds.
+python3 -B "$SCRIPTS/capacity_test.py" prepare "$OS_IMG" "$work" ||
+  fail "cannot prepare capacity fixtures"
+legacy="$work/legacy.img"
+cp "$legacy" "$work/legacy.expected" || fail "cannot copy legacy disk"
+# Only replacing the old kernel may change the expected boot image.
+printf 'old' | dd of="$legacy" bs=1 seek=$((33 * 512)) conv=notrunc status=none ||
+  fail "cannot mark old kernel"
+disk="$legacy" launch first-launch "$work/legacy.expected"
+disk="$legacy" launch next-launch "$legacy"
+legacy_hash="$(sha256sum < "$legacy")"
+make upgrade-disk DISK="$legacy" || fail "cannot migrate a legacy disk"
+[ "$(stat -c %s "$work/legacy.upgraded.img")" = "$(stat -c %s "$OS_IMG")" ] &&
+  [ "$(sha256sum < "$legacy")" = "$legacy_hash" ] ||
+  fail "migration changed the source or failed to expand the root"
+disk="$work/legacy.upgraded.img" launch upgraded-launch "$work/legacy.upgraded.img"
+echo "[PASS] legacy boot, write, reboot and upgrade on a larger copy"
+
+large="$work/large.img"
+disk="$large" launch capacity-launch "$large"
+python3 -B "$SCRIPTS/capacity_test.py" verify "$OS_IMG" "$work" ||
+  fail "the large copy differs on disk"
+disk="$large" launch capacity-reboot-launch "$large"
+
 launch first-launch "$OS_IMG"
 launch next-launch "$disk"
 
@@ -251,7 +275,7 @@ prepare "$disk" >/dev/null &&
   fail "a failed kernel update was not repaired"
 cp "$OS_IMG" "$work/image" && cp "$BUILD_DIR/root.img" "$work/root" ||
   fail "cannot copy the images"
-for limit in 1000 2500; do  # stops in root.img, then in os.img
+for limit in 1000 8704; do  # stops in root.img, then in os.img
   if (ulimit -c 0 -f "$limit"; make -B all) >/dev/null 2>&1; then
     fail "a build that ran out of space succeeded"
   fi

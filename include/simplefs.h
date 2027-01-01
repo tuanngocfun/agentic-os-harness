@@ -6,12 +6,16 @@
 #include <stdint.h>
 
 #define SIMPLEFS_MAGIC 0x31534653u
-#define SIMPLEFS_VERSION 1
-#define SIMPLEFS_DIR_START 1
-#define SIMPLEFS_DIR_SECTORS 4
-#define SIMPLEFS_MAX_FILES 32
 #define SIMPLEFS_NAME_MAX 32
-#define SIMPLEFS_DATA_START (SIMPLEFS_DIR_START + SIMPLEFS_DIR_SECTORS)
+#define SIMPLEFS_DIR_START 1
+/* Version 1 remains the format for disks up to 2 MiB, including RAM disks. */
+#define SIMPLEFS_V1_MAX_SECTORS 4096u
+#define SIMPLEFS_V1_DIR_SECTORS 4
+#define SIMPLEFS_V1_DATA_START (SIMPLEFS_DIR_START + SIMPLEFS_V1_DIR_SECTORS)
+#define SIMPLEFS_V1_MAX_FILES 32
+#define SIMPLEFS_MAX_SECTORS 16384u
+#define SIMPLEFS_DIR_SECTORS 16
+#define SIMPLEFS_MAX_FILES 128
 
 struct simplefs_file_info {
     uint32_t start_sector;

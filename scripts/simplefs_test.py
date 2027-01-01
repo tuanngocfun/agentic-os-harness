@@ -51,7 +51,7 @@ def fixtures(good):
                   lambda d: put(d, 12, SECTORS - 1))
     yield "image one sector longer", good + bytes(512), False
     yield "image one sector shorter", good[:-512], False
-    yield "image larger than supported", good + bytes(4096 * 512), False
+    yield "v1 image past the legacy size", good + bytes(4096 * 512), False
     yield "image without data sectors", good[:5 * 512], False
 
     yield changed("empty name", False, lambda d: rename(d, 0, b""))
@@ -89,6 +89,32 @@ def fixtures(good):
                   lambda d: put(d, entry(2, "start"), 0xFFFFFFFF))
 
 
+def expanded_fixtures():
+    entries = [(str(i).encode(), b"x", i) for i in range(128)]
+    disk = simplefs.pack(4097, entries)
+    yield "smallest v2 root", bytes(disk), True
+    for name, offset, value in (
+            ("v1 version on v2 root", 4, 1),
+            ("v1 slot count on v2 root", 32, 32),
+            ("v1 directory length on v2 root", 20, 4),
+            ("free hint in directory", 28, 16),
+            ("start in directory", entry(127, "start"), 16),
+            ("overlap with first file", entry(127, "start"), 17),
+            ("high slot past end", entry(127, "start"), 4097)):
+        broken = bytearray(disk)
+        put(broken, offset, value)
+        yield name, bytes(broken), False
+    rename(disk, 127, b"0")
+    yield "last file duplicates first", bytes(disk), False
+    disk = simplefs.pack(16384, entries)
+    put(disk, entry(127, "start"), 16383)
+    disk[-512] = ord("x")
+    yield "last slot and sector", bytes(disk), True
+    disk.extend(bytes(512))
+    put(disk, 12, 16385)
+    yield "partition too large", bytes(disk), False
+
+
 def random_images(good, count):
     source = random.Random(1)
     values = (0, 1, 2, 4, 5, 6, 7, 32, 63, 64, 65, 512, 513, 0x2E, 0x2F, 0x61,
@@ -117,7 +143,7 @@ def main():
     simplefs.create(good_path, SECTORS, sources)
     good = good_path.read_bytes()
 
-    cases = list(fixtures(good))
+    cases = list(fixtures(good)) + list(expanded_fixtures())
     cases += [(f"random image {number}", image, None)
               for number, image in enumerate(random_images(good, 2000))]
     paths = []

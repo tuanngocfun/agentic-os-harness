@@ -13,20 +13,20 @@ import simplefs as fs  # noqa: E402
 
 LBA = 2
 SPLIT = LBA * fs.SECTOR
-SECTORS = fs.DATA_START + 6
+SECTORS = fs.DIR_START + fs.V1_DIR_SECTORS + 6
 GUEST = [(b"sh", b"old", 1), (b"readme.txt", b"edited", 3),
          (b"\xff.dat", bytes(range(256)) * 3, 0xfe000001), (b"empty", b"", 7)]
 BUILD = [(b"sh", b"s" * 513, 5), (b"kill", b"new", 0),
          (b"readme.txt", b"default", 0), (b"extra", b"unused", 0)]
 
 
-def disk(version, files):
+def disk(version, files, sectors=SECTORS):
     boot = bytearray(SPLIT)
     boot[0] = boot[fs.SECTOR] = version
     boot[450] = 0x7f
-    struct.pack_into("<II", boot, 454, LBA, SECTORS)
+    struct.pack_into("<II", boot, 454, LBA, sectors)
     boot[510:512] = b"\x55\xaa"
-    return bytes(boot + fs.pack(SECTORS, files))
+    return bytes(boot + fs.pack(sectors, files))
 
 
 class UpgradeTests(unittest.TestCase):
@@ -74,13 +74,37 @@ class UpgradeTests(unittest.TestCase):
         self.assertEqual(self.source.read_bytes(), disk(1, GUEST))
         self.assertEqual(self.build.read_bytes(), disk(2, BUILD))
 
+    def test_legacy_disk_expands_on_copy_only(self):
+        legacy = disk(1, GUEST, 4096)
+        current = disk(2, BUILD, 16384)
+        self.source.write_bytes(legacy)
+        self.build.write_bytes(current)
+        upgraded = self.upgrade().read_bytes()
+        self.assertEqual(self.source.read_bytes(), legacy)
+        self.assertEqual(upgraded[:SPLIT], current[:SPLIT])
+        self.assertEqual(len(upgraded), len(current))
+        self.assertEqual(fs.unpack(upgraded[SPLIT:]),
+                         {name: (data, flags) for name, data, flags in GUEST[1:] + BUILD[:2]})
+        fs.refresh(self.source, self.build, LBA)
+        self.assertEqual(self.source.read_bytes(), disk(2, GUEST, 4096))
+
+    def test_bad_legacy_partition_count_rejected_before_refresh_or_upgrade(self):
+        source = bytearray(disk(1, GUEST, 4096))
+        struct.pack_into("<I", source, 458, 16384)
+        self.source.write_bytes(source)
+        self.build.write_bytes(disk(2, BUILD, 16384))
+        self.check_rejected("partition layout")
+        with self.assertRaisesRegex(fs.SimpleFSError, "partition layout"):
+            fs.refresh(self.source, self.build, LBA)
+        self.assertEqual(self.source.read_bytes(), source)
+
     def test_no_room_for_larger_program(self):
         files = [GUEST[0], (b"large", bytes(5 * fs.SECTOR), 0)]
         self.source.write_bytes(disk(1, files))
         self.check_rejected("image is full")
 
     def test_no_directory_slots_for_new_program(self):
-        files = [(str(i).encode(), b"", 0) for i in range(fs.MAX_FILES)]
+        files = [(str(i).encode(), b"", 0) for i in range(32)]
         self.source.write_bytes(disk(1, files))
         self.check_rejected("at most")
 

@@ -41,7 +41,7 @@ KERNEL_LBA_START = 33
 # Disk layout: MBR, stage 2, kernel, then the SimpleFS root partition.
 FS_PARTITION_TYPE = 0x7F
 FS_PARTITION_LBA = 2048
-FS_PARTITION_SECTORS = 4096
+FS_PARTITION_SECTORS = 16384
 IMAGE_SECTORS = $(shell echo $$(( $(FS_PARTITION_LBA) + $(FS_PARTITION_SECTORS) )))
 
 BOOT_BIN = $(BUILD_DIR)/boot.bin
@@ -128,7 +128,7 @@ $(KERNEL_DEFINES_STAMP) $(USER_FLAGS_STAMP): FORCE | guard-paths
 		rm "$$tmp"; \
 	fi
 
-$(BOOT_CONFIG): $(KERNEL_BIN) | guard-paths
+$(BOOT_CONFIG): $(KERNEL_BIN) Makefile | guard-paths
 	@mkdir -p $(BUILD_DIR)
 	@sectors=$$((($$(wc -c < $(KERNEL_BIN)) + 511) / 512)); \
 	if [ "$$sectors" -lt 1 ]; then sectors=1; fi; \
@@ -290,7 +290,7 @@ $(USER_BUILD)/%.o: $(USER_DIR)/%.c $(USER_FLAGS_STAMP)
 $(USER_ELFS): $(USER_BUILD)/%: $(USER_BUILD)/%.o $(USER_LIB_OBJS) $(USER_DIR)/lib/user.ld
 	$(CC) $(USER_LDFLAGS) $(SECTION_LDFLAGS) $(USER_LIB_OBJS) $< $(LIBS) -o $@
 
-$(FS_IMG): tools/simplefs.py $(USER_ELFS) $(ROOT_FILES)
+$(FS_IMG): Makefile tools/simplefs.py $(USER_ELFS) $(ROOT_FILES)
 	python3 tools/simplefs.py create --sectors $(FS_PARTITION_SECTORS) $@ $(USER_ELFS) $(ROOT_FILES)
 
 $(BUILD_DIR)/ne2000.o $(BUILD_DIR)/net.o: $(BUILD_DIR)/%.o: $(KERNEL_DIR)/%.c $(KERNEL_DEFINES_STAMP)

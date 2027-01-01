@@ -527,9 +527,14 @@ def check_failed_copy(machine):
                  machine.run("cat" + " usertests" * 14 + " > part.tmp", 60), "")
     size = int(machine.run("wc part.tmp").split()[-1])
     repeats = (free_values(machine)[1] * 1024 + 512) // (2 * size) + 1
-    expect_equal("build the large copy fixture",
-                 machine.run("cat" + " part.tmp" * repeats + " > big.tmp", 60),
-                 "")
+    # Fit every command within the exec argument limit on larger disks.
+    redirect = " > big.tmp"
+    while repeats:
+        chunk = min(repeats, 14)
+        expect_equal("build the large copy fixture",
+                     machine.run("cat" + " part.tmp" * chunk + redirect, 90), "")
+        redirect = " >> big.tmp"
+        repeats -= chunk
     before = free_values(machine)
     text = machine.run("cp big.tmp copy.tmp", 60)
     expect("cp reports a full disk", "no space left" in text, text)
@@ -809,6 +814,32 @@ def scenario_flush_error(machine, command):
                         else "SYSTEM_POWEROFF")
 
 
+def scenario_capacity_launch(machine):
+    boot(machine)
+    machine.wait_marker("ROOT_DISK_OK")
+    expect("8 MiB root is persistent", "of 8192 KB (persistent)" in machine.run("free"))
+    expect_equal("copy over 2 MiB into slot 128",
+                 machine.run("cp source.dat final.dat", 60), "")
+    expect_equal("slot 129 is refused",
+                 machine.run("cp readme.txt overflow"),
+                 "cp: readme.txt to overflow: no space left\n")
+    power_off(machine)
+
+
+def scenario_capacity_reboot_launch(machine):
+    boot(machine)
+    machine.wait_marker("ROOT_DISK_OK")
+    listing = machine.run("ls").splitlines()
+    expect("128 slots survive a reboot", len(listing) == 128 and
+           listing[-1].split() == ["2420004", "final.dat"], listing[-3:])
+    expect_equal("read every byte of the last file after reboot",
+                 machine.run("wc final.dat", 60), "220000 440001 2420004\n")
+    expect_equal("free the last slot", machine.run("rm final.dat"), "")
+    expect_equal("reuse the slot", machine.run("echo reused > again"), "")
+    expect_equal("read the reused slot", machine.run("cat again"), "reused\n")
+    power_off(machine)
+
+
 def scenario_first_launch(machine):
     boot(machine)
     machine.run("echo keep me > mine.txt")
@@ -870,6 +901,8 @@ SCENARIOS = {
     "append-recovery": scenario_append_recovery,
     "flush-reboot": lambda guest: scenario_flush_error(guest, "reboot"),
     "flush-poweroff": lambda guest: scenario_flush_error(guest, "poweroff"),
+    "capacity-launch": scenario_capacity_launch,
+    "capacity-reboot-launch": scenario_capacity_reboot_launch,
     "first-launch": scenario_first_launch,
     "next-launch": scenario_next_launch,
     "upgraded-launch": scenario_upgraded_launch,

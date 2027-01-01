@@ -60,24 +60,24 @@ entry_field() {  # file number, byte offset in its directory entry
     "$SOURCE_IMG" | tr -d ' '
 }
 
-# Fail every write to one directory sector and to the last sector of /sh, as a
-# bad disk would.
+# The packed template ends with readme.txt. Fail writes to its directory
+# sector, the first free slot and the end of /sh, even across slot boundaries.
+readme="$(python3 tools/simplefs.py list "$SOURCE_IMG" \
+  --lba "$FS_PARTITION_LBA" | grep -n ' readme[.]txt$' | cut -d: -f1)"
+[ -n "$readme" ] || fail "missing readme.txt"
 sh_last="$((FS_PARTITION_LBA + $(entry_field 1 36) + $(entry_field 1 44) - 1))"
 cp "$SOURCE_IMG" "$OS_IMG" || fail "cannot copy the image"
-cat > "$work/write-error.conf" <<CONF
+for sector in "$((FS_PARTITION_LBA + 1 + (readme - 1) / 8))" \
+              "$((FS_PARTITION_LBA + 1 + readme / 8))" "$sh_last"; do
+  cat >> "$work/write-error.conf" <<CONF
 [inject-error]
 event = "write_aio"
 iotype = "write"
 errno = "5"
-sector = "$((FS_PARTITION_LBA + 3))"
-once = "off"
-[inject-error]
-event = "write_aio"
-iotype = "write"
-errno = "5"
-sector = "$sh_last"
+sector = "$sector"
 once = "off"
 CONF
+done
 DRIVE="blkdebug:$work/write-error.conf:$OS_IMG" run_scenario write-error
 python3 tools/simplefs.py check "$OS_IMG" --lba "$FS_PARTITION_LBA" ||
   fail "filesystem is inconsistent after failed writes"
@@ -137,12 +137,11 @@ echo_flushes=3
 # Make the first file after the programs and the last directory sector unreadable
 # once the guest has run sync.
 cp "$SOURCE_IMG" "$OS_IMG" || fail "cannot copy the image"
-readme="$(python3 tools/simplefs.py list "$SOURCE_IMG" \
-  --lba "$FS_PARTITION_LBA" | grep -n 'readme.txt' | cut -d: -f1)"
+directory="$(od -An -tu4 -N 4 -j "$((FS_PARTITION_LBA * 512 + 20))" "$SOURCE_IMG")"
 # An explicit sync with no pending writes reaches flush_to_os only in QEMU.
 after_flushes "$((echo_flushes + 1))" flush_to_os > "$work/read-error.conf" ||
   fail "cannot prepare read error"
-for sector in "$((FS_PARTITION_LBA + 4))" \
+for sector in "$((FS_PARTITION_LBA + directory))" \
   "$((FS_PARTITION_LBA + $(entry_field "$((readme - 1))" 36)))"; do
   cat >> "$work/read-error.conf" <<CONF
 [inject-error]
@@ -177,7 +176,8 @@ patch_image() {
   printf "$2" | dd of="$OS_IMG" bs=1 conv=notrunc 2>/dev/null \
     seek="$((FS_PARTITION_LBA * 512 + $1))" || fail "cannot damage the image"
 }
-for damage in "0 XXXX" "$((512 + 64 + 36)) \\005\\000" "$((512 + 64 + 4)) init\\000"; do
+first_data="$(printf '\\%03o' "$(entry_field 0 36)")"
+for damage in "0 XXXX" "$((512 + 64 + 36)) $first_data" "$((512 + 64 + 4)) init\\000"; do
   cp "$SOURCE_IMG" "$OS_IMG" || fail "cannot copy the image"
   patch_image "${damage%% *}" "${damage#* }"
   if python3 tools/simplefs.py check "$OS_IMG" --lba "$FS_PARTITION_LBA" \

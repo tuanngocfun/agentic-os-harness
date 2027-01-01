@@ -10,7 +10,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define MAX_DISK_SECTORS 5000u
+#define MAX_DISK_SECTORS (SIMPLEFS_MAX_SECTORS + 1)
 #define NO_FAULT 0xFFFFFFFFu
 
 static uint8_t disk[MAX_DISK_SECTORS * SECTOR_SIZE];
@@ -111,11 +111,10 @@ static int load(const char *path) {
         perror(path);
         return 0;
     }
-    memset(disk, 0, sizeof(disk));
     size = fread(disk, 1, sizeof(disk), file);
     fclose(file);
     device.sector_count = (uint32_t)(size / SECTOR_SIZE);
-    memcpy(pristine, disk, sizeof(disk));
+    memcpy(pristine, disk, size);
     writes = 0;
     return 1;
 }
@@ -128,7 +127,7 @@ static int mount_all(int count, char **paths) {
             return 1;
         }
         status = simplefs_mount(&device);
-        if (writes != 0 || memcmp(disk, pristine, sizeof(disk))) {
+        if (writes != 0 || memcmp(disk, pristine, device.sector_count * SECTOR_SIZE)) {
             fprintf(stderr, "%s: mount wrote to the disk\n", paths[i]);
             return 1;
         }
@@ -322,7 +321,7 @@ static void check_copy(const char *image) {
             name, 0, "mid-copy read error damaged target or leaked space");
 
     /* Overwriting an existing file should not need a second directory slot. */
-    for (int i = 0; i < SIMPLEFS_MAX_FILES - 4; i++) {
+    for (int i = 0; i < SIMPLEFS_V1_MAX_FILES - 4; i++) {
         char path[16];
         snprintf(path, sizeof(path), "/file%d", i);
         require(simplefs_open(path, VFS_O_CREAT, NULL) == VFS_SUCCESS,
@@ -463,7 +462,7 @@ static void check_modes(const char *image) {
 
 /* Set up two durable files with free sectors after /old. */
 static void prepare_disk(uint32_t available) {
-    device.sector_count = SIMPLEFS_DATA_START + 2 + 6 + available;
+    device.sector_count = SIMPLEFS_V1_DATA_START + 2 + 6 + available;
     memset(disk, 0xAC, device.sector_count * SECTOR_SIZE);
     require(simplefs_format(&device) == VFS_SUCCESS &&
             simplefs_open("/gap", VFS_O_CREAT, NULL) == VFS_SUCCESS &&
@@ -476,13 +475,16 @@ static void prepare_disk(uint32_t available) {
     writes = flushes = 0;
 }
 
-static void check_directory_reads(void) {
+static void check_directory_reads(uint32_t sectors, unsigned slots) {
     const char *name = "directory lookup";
     struct simplefs_file_info info;
     char path[16];
 
-    prepare_disk(5);
-    for (unsigned slot = 2; slot < SIMPLEFS_MAX_FILES; slot++) {
+    device.sector_count = sectors;
+    require(simplefs_format(&device) == VFS_SUCCESS &&
+            simplefs_open("/gap", VFS_O_CREAT, NULL) == VFS_SUCCESS,
+            name, 0, "setup");
+    for (unsigned slot = 1; slot < slots; slot++) {
         snprintf(path, sizeof(path), "/file%u", slot);
         require(simplefs_open(path, VFS_O_CREAT, NULL) == VFS_SUCCESS,
                 name, slot, "create");
@@ -492,7 +494,7 @@ static void check_directory_reads(void) {
     }
     reads = 0;
     require(simplefs_stat("/missing", &info) == VFS_ENOENT &&
-            reads == SIMPLEFS_DIR_SECTORS, name, 0, "miss");
+            reads == slots / 8, name, 0, "miss");
     require(simplefs_open("/extra", VFS_O_CREAT, NULL) == VFS_ENOSPC,
             name, 0, "full directory");
     unreadable = SIMPLEFS_DIR_START + 1;
@@ -508,7 +510,7 @@ static void check_directory_reads(void) {
             simplefs_stat("/extra", &info) == VFS_SUCCESS &&
             simplefs_stat("/file16", &info) == VFS_ENOENT,
             name, 0, "reuse after deletion");
-    puts("[PASS] directory lookup reads each sector once and stops at a match or error");
+    printf("[PASS] %u slots, one read per directory sector until a match or error\n", slots);
 }
 
 static void check_staging_errors(void) {
@@ -810,7 +812,8 @@ static int run_faults(const char *image) {
     printf("[PASS] %u failed writes left files and free space intact\n", cases);
     check_modes(image);
     check_copy(image);
-    check_directory_reads();
+    check_directory_reads(SIMPLEFS_V1_MAX_SECTORS, SIMPLEFS_V1_MAX_FILES);
+    check_directory_reads(SIMPLEFS_MAX_SECTORS, SIMPLEFS_MAX_FILES);
     check_staging_errors();
     check_write_boundaries();
     check_durable_returns();

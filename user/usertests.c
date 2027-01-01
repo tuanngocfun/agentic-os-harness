@@ -121,7 +121,8 @@ static void test_disk_full(void) {
 
     (void)sysinfo(&before);
     fd = open("/ut.full", O_WRONLY | O_CREAT | O_TRUNC);
-    for (int i = 0; i < 1024 && result >= 0; i++) {
+    /* One more block than the whole disk could hold must reach ENOSPC. */
+    for (uint32_t i = 0; i <= before.disk_sectors / (sizeof(block) / 512u) && result >= 0; i++) {
         result = write(fd, block, sizeof(block));
     }
     check("disk full is reported", is_error(result, SYSCALL_ENOSPC));

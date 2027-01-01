@@ -26,12 +26,13 @@ struct simplefs_dir_entry {
     uint32_t reserved[3];
 };
 
-#define SIMPLEFS_MAX_TRACKED_SECTORS 4096u
+_Static_assert(sizeof(struct simplefs_superblock) == 36, "SimpleFS superblock layout");
+_Static_assert(sizeof(struct simplefs_dir_entry) == 64, "SimpleFS entry layout");
 
 static struct block_device *simplefs_dev;
 static struct simplefs_superblock simplefs_sb;
 static int simplefs_mounted;
-static uint8_t simplefs_sector_used[SIMPLEFS_MAX_TRACKED_SECTORS / 8];
+static uint8_t simplefs_sector_used[SIMPLEFS_MAX_SECTORS / 8];
 
 static int simplefs_read_entry(uint32_t index, struct simplefs_dir_entry *entry);
 static int simplefs_find_entry(const char *name, uint32_t *index_out,
@@ -55,11 +56,26 @@ static int simplefs_validate_dev(struct block_device *dev) {
         return VFS_EINVAL;
     }
     if (dev->sector_size != SECTOR_SIZE ||
-        dev->sector_count <= SIMPLEFS_DATA_START ||
-        dev->sector_count > SIMPLEFS_MAX_TRACKED_SECTORS) {
+        dev->sector_count <= SIMPLEFS_V1_DATA_START ||
+        dev->sector_count > SIMPLEFS_MAX_SECTORS) {
         return VFS_EINVAL;
     }
     return VFS_SUCCESS;
+}
+
+/* Derive bounds from the partition, never from an unchecked superblock.
+ * V2 retains the entry layout and flags, and adds twelve directory sectors. */
+static void simplefs_layout(uint32_t sectors) {
+    int legacy = sectors <= SIMPLEFS_V1_MAX_SECTORS;
+    simplefs_sb.magic = SIMPLEFS_MAGIC;
+    simplefs_sb.version = legacy ? 1 : 2;
+    simplefs_sb.sector_size = SECTOR_SIZE;
+    simplefs_sb.total_sectors = sectors;
+    simplefs_sb.dir_start = SIMPLEFS_DIR_START;
+    simplefs_sb.dir_sectors = legacy ? SIMPLEFS_V1_DIR_SECTORS : SIMPLEFS_DIR_SECTORS;
+    simplefs_sb.data_start = simplefs_sb.dir_start + simplefs_sb.dir_sectors;
+    simplefs_sb.next_free_sector = simplefs_sb.data_start;
+    simplefs_sb.max_files = legacy ? SIMPLEFS_V1_MAX_FILES : SIMPLEFS_MAX_FILES;
 }
 
 static void simplefs_bitmap_clear_all(void) {
@@ -82,7 +98,7 @@ static int simplefs_mark_run_used(uint32_t start, uint32_t count) {
     if (count == 0) {
         return VFS_SUCCESS;
     }
-    if (start < SIMPLEFS_DATA_START ||
+    if (start < simplefs_sb.data_start ||
         start >= simplefs_sb.total_sectors ||
         count > simplefs_sb.total_sectors - start) {
         return VFS_EIO;
@@ -100,7 +116,7 @@ static int simplefs_mark_run_used(uint32_t start, uint32_t count) {
 
 static void simplefs_mark_run_free(uint32_t start, uint32_t count) {
     if (count == 0 ||
-        start < SIMPLEFS_DATA_START ||
+        start < simplefs_sb.data_start ||
         start >= simplefs_sb.total_sectors ||
         count > simplefs_sb.total_sectors - start) {
         return;
@@ -140,11 +156,11 @@ static int simplefs_rebuild_allocation_map(void) {
     uint32_t first;
 
     simplefs_bitmap_clear_all();
-    for (uint32_t i = 0; i < SIMPLEFS_DATA_START; i++) {
+    for (uint32_t i = 0; i < simplefs_sb.data_start; i++) {
         simplefs_sector_set(i);
     }
 
-    for (uint32_t i = 0; i < SIMPLEFS_MAX_FILES; i++) {
+    for (uint32_t i = 0; i < simplefs_sb.max_files; i++) {
         int status = simplefs_read_entry(i, &entry);
         if (status != VFS_SUCCESS) {
             return status;
@@ -163,7 +179,7 @@ static int simplefs_rebuild_allocation_map(void) {
         if (entry.allocated_sectors == 0) {
             continue;
         }
-        if (entry.start_sector < SIMPLEFS_DATA_START ||
+        if (entry.start_sector < simplefs_sb.data_start ||
             entry.start_sector >= simplefs_sb.total_sectors ||
             entry.allocated_sectors > simplefs_sb.total_sectors - entry.start_sector) {
             return VFS_EIO;
@@ -217,7 +233,7 @@ static int simplefs_read_entry(uint32_t index, struct simplefs_dir_entry *entry)
     uint32_t sector_lba = simplefs_sb.dir_start + (index / entries_per_sector);
     uint32_t sector_offset = (index % entries_per_sector) * sizeof(struct simplefs_dir_entry);
 
-    if (!entry || index >= SIMPLEFS_MAX_FILES) {
+    if (!entry || index >= simplefs_sb.max_files) {
         return VFS_EINVAL;
     }
 
@@ -243,7 +259,7 @@ static int simplefs_write_entry(uint32_t index, const struct simplefs_dir_entry 
     uint32_t sector_lba = simplefs_sb.dir_start + (index / entries_per_sector);
     uint32_t sector_offset = (index % entries_per_sector) * sizeof(struct simplefs_dir_entry);
 
-    if (!entry || index >= SIMPLEFS_MAX_FILES) {
+    if (!entry || index >= simplefs_sb.max_files) {
         return VFS_EINVAL;
     }
 
@@ -288,10 +304,11 @@ static int simplefs_find_entry(const char *name, uint32_t *index_out,
     enum { PER_SECTOR = SECTOR_SIZE / sizeof(struct simplefs_dir_entry) };
     struct simplefs_dir_entry entries[PER_SECTOR];
     _Static_assert(sizeof(entries) == SECTOR_SIZE, "directory sector layout");
-    _Static_assert(PER_SECTOR * SIMPLEFS_DIR_SECTORS == SIMPLEFS_MAX_FILES,
+    _Static_assert(PER_SECTOR * SIMPLEFS_V1_DIR_SECTORS == SIMPLEFS_V1_MAX_FILES &&
+                   PER_SECTOR * SIMPLEFS_DIR_SECTORS == SIMPLEFS_MAX_FILES,
                    "directory size");
 
-    for (uint32_t i = 0; i < SIMPLEFS_DIR_SECTORS; i++) {
+    for (uint32_t i = 0; i < simplefs_sb.dir_sectors; i++) {
         uint32_t lba = simplefs_sb.dir_start + i;
         if (simplefs_dev->read_sector(simplefs_dev, lba, entries) != BLKDEV_SUCCESS) {
             return VFS_EIO;
@@ -323,11 +340,11 @@ static int simplefs_allocate_sectors(uint32_t count, uint32_t *start_out) {
         return VFS_SUCCESS;
     }
 
-    if (count > simplefs_sb.total_sectors - SIMPLEFS_DATA_START) {
+    if (count > simplefs_sb.total_sectors - simplefs_sb.data_start) {
         return VFS_ENOSPC;
     }
 
-    for (uint32_t start = SIMPLEFS_DATA_START;
+    for (uint32_t start = simplefs_sb.data_start;
          start <= simplefs_sb.total_sectors - count;
          start++) {
         uint32_t run = 0;
@@ -434,16 +451,7 @@ int simplefs_format(struct block_device *dev) {
     }
 
     simplefs_dev = dev;
-    memset(&simplefs_sb, 0, sizeof(simplefs_sb));
-    simplefs_sb.magic = SIMPLEFS_MAGIC;
-    simplefs_sb.version = SIMPLEFS_VERSION;
-    simplefs_sb.sector_size = SECTOR_SIZE;
-    simplefs_sb.total_sectors = dev->sector_count;
-    simplefs_sb.dir_start = SIMPLEFS_DIR_START;
-    simplefs_sb.dir_sectors = SIMPLEFS_DIR_SECTORS;
-    simplefs_sb.data_start = SIMPLEFS_DATA_START;
-    simplefs_sb.next_free_sector = SIMPLEFS_DATA_START;
-    simplefs_sb.max_files = SIMPLEFS_MAX_FILES;
+    simplefs_layout(dev->sector_count);
 
     memset(sector, 0, sizeof(sector));
     memcpy(sector, &simplefs_sb, sizeof(simplefs_sb));
@@ -452,7 +460,7 @@ int simplefs_format(struct block_device *dev) {
     }
 
     memset(sector, 0, sizeof(sector));
-    for (uint32_t i = 0; i < SIMPLEFS_DIR_SECTORS; i++) {
+    for (uint32_t i = 0; i < simplefs_sb.dir_sectors; i++) {
         if (dev->write_sector(dev, SIMPLEFS_DIR_START + i, sector) != BLKDEV_SUCCESS) {
             return VFS_EIO;
         }
@@ -481,17 +489,16 @@ int simplefs_mount(struct block_device *dev) {
         return VFS_EIO;
     }
 
-    memcpy(&simplefs_sb, sector, sizeof(simplefs_sb));
-    if (simplefs_sb.magic != SIMPLEFS_MAGIC ||
-        simplefs_sb.version != SIMPLEFS_VERSION ||
-        simplefs_sb.sector_size != SECTOR_SIZE ||
-        simplefs_sb.total_sectors != dev->sector_count ||
-        simplefs_sb.dir_start != SIMPLEFS_DIR_START ||
-        simplefs_sb.dir_sectors != SIMPLEFS_DIR_SECTORS ||
-        simplefs_sb.data_start != SIMPLEFS_DATA_START ||
-        simplefs_sb.max_files != SIMPLEFS_MAX_FILES ||
-        simplefs_sb.next_free_sector < SIMPLEFS_DATA_START ||
-        simplefs_sb.next_free_sector > dev->sector_count) {
+    struct simplefs_superblock on_disk;
+    memcpy(&on_disk, sector, sizeof(on_disk));
+    simplefs_layout(dev->sector_count);
+    /* Only the hint may vary. Never trust it for allocation. */
+    if (on_disk.next_free_sector < simplefs_sb.data_start ||
+        on_disk.next_free_sector > dev->sector_count) {
+        return VFS_EIO;
+    }
+    on_disk.next_free_sector = simplefs_sb.next_free_sector;
+    if (memcmp(&on_disk, &simplefs_sb, sizeof(on_disk)) != 0) {
         return VFS_EIO;
     }
 
@@ -904,7 +911,7 @@ int simplefs_entry_at(uint32_t index, char *name_out,
     if (!name_out || !out) {
         return VFS_EINVAL;
     }
-    if (index >= SIMPLEFS_MAX_FILES) {
+    if (index >= simplefs_sb.max_files) {
         return VFS_ENOENT;
     }
     status = simplefs_read_entry(index, &entry);
@@ -928,7 +935,7 @@ void simplefs_usage(uint32_t *total_sectors, uint32_t *free_sectors) {
     uint32_t free_count = 0;
 
     if (simplefs_mounted) {
-        for (uint32_t i = SIMPLEFS_DATA_START; i < simplefs_sb.total_sectors;
+        for (uint32_t i = simplefs_sb.data_start; i < simplefs_sb.total_sectors;
              i++) {
             if (!simplefs_sector_is_used(i)) {
                 free_count++;

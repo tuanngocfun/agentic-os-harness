@@ -15,10 +15,6 @@ fail() {
   exit 1
 }
 
-partition_entry() {
-  od -An -v -tx1 -j 446 -N 64 "$1"
-}
-
 # Our boot sector gives the first partition type 7f. The rest of the layout may
 # differ, so that reset also takes disks from older builds.
 is_guest_disk() {
@@ -112,14 +108,8 @@ fi
 [ ! "$image" -ef "$disk" ] || fail "DISK must not be the build image"
 is_guest_disk "$disk" ||
   fail "$disk is not a disk made by 'make run'; choose another DISK"
-if [ "$(stat -c %s "$image")" != "$(stat -c %s "$disk")" ] ||
-   [ "$(partition_entry "$image")" != "$(partition_entry "$disk")" ]; then
-  fail "$disk has a different layout from this build. Save what you need" \
-    "with tools/simplefs.py, then run: $reset_command"
-fi
-check_not_running
-dd if="$image" of="$disk" bs=512 count="$partition_lba" conv=notrunc \
-  status=none || fail "could not update the kernel on $disk. Its files are" \
-    "unchanged; the next 'make run' tries again."
+python3 tools/simplefs.py refresh "$disk" "$image" --lba "$partition_lba" ||
+  fail "could not update the kernel on $disk. Its files are unchanged." \
+    "Retry after checking the disk. To start over: $reset_command"
 echo "Using $disk with the current kernel. Its programs and files are" \
   "unchanged. To start over: $reset_command"
