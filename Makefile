@@ -329,10 +329,10 @@ reset-disk: guard-paths
 	@bash scripts/guest_disk.sh reset "$(BUILD_DIR)" "$$DISK"
 
 run: guest-disk
-	$(QEMU) -drive file="$(QEMU_DISK)",format=raw -m 512M -no-reboot
+	$(QEMU) -nic none -drive file="$(QEMU_DISK)",format=raw -m 512M -no-reboot
 
 run-serial: guest-disk
-	$(QEMU) -drive file="$(QEMU_DISK)",format=raw -m 512M -serial file:"$(KERNEL_LOG)" -serial mon:stdio -display none -no-reboot
+	$(QEMU) -nic none -drive file="$(QEMU_DISK)",format=raw -m 512M -serial file:"$(KERNEL_LOG)" -serial mon:stdio -display none -no-reboot
 
 test: test-boot test-shell
 
