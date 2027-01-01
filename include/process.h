@@ -54,6 +54,20 @@ enum process_state {
     PROCESS_ZOMBIE
 };
 
+struct signal_action {
+    uint32_t handler;
+    uint32_t trampoline;
+};
+
+struct signal_state {
+    uint32_t mask;
+    struct signal_action actions[3]; /* SIGINT, SIGTERM and SIGCHLD */
+    /* Handlers are serialized. Only the kernel can edit the return frame. */
+    uint32_t active;
+    uint32_t saved_mask;
+    struct interrupt_frame saved_frame;
+};
+
 struct process {
     uint32_t pid;
     uint32_t esp;
@@ -100,6 +114,7 @@ struct process {
     uint32_t controls_terminal; // Survives Ctrl-C (the interactive shell)
 
     // Signal state
+    struct signal_state signals;
     uint32_t pending_signals;   // Bitmask of pending signals (bits 0-31)
     uint32_t killed_by_signal;  // Non-zero if killed by signal (signal number)
 
@@ -107,6 +122,9 @@ struct process {
     uint32_t heap_start;        // User heap start address
     uint32_t heap_end;          // Current heap end (brk)
     uint32_t stack_limit;       // Lowest growable stack address (0 = fixed)
+
+    /* One private completion, dropped on successful exec or exit. */
+    struct vfs_read_request *async_read;
 
     // Local descriptors reference refcounted VFS open-file descriptions.
     struct process_fd fds[PROCESS_MAX_FDS];
@@ -132,6 +150,7 @@ void process_set_address_space(struct process *proc, uint32_t cr3);
 int process_allow_test_marker(struct process *proc, uint32_t marker);
 int process_consume_test_marker(struct process *proc, uint32_t marker);
 void process_clear_test_markers(struct process *proc);
+void process_discard_read(struct process *proc);
 void process_fd_table_init(struct process *proc);
 /* Lowest unused descriptor, or VFS_EMFILE. */
 int process_fd_find_free(const struct process *proc);
@@ -173,7 +192,7 @@ void process_set_name(struct process *proc, const char *path);
 /* Lowest address the stack may reach; the guard page sits right below it. */
 uint32_t process_stack_floor(const struct process *proc);
 
-/* Ctrl-C: end every ordinary process in the group. Returns how many. */
+/* Ctrl-C sends SIGINT to ordinary processes in the group. Returns how many. */
 int process_interrupt_group(uint32_t pgid);
 /* End the current process after a CPU exception raised in ring 3. */
 void process_mark_fault_exit(struct process *proc, uint32_t signum,
@@ -181,6 +200,9 @@ void process_mark_fault_exit(struct process *proc, uint32_t signum,
 
 /* Signal helpers */
 void process_signal_init(struct process *proc);
+void process_signal_exec(struct process *proc);
+uint32_t process_signal_install(struct process *proc, uint32_t signum,
+                                uint32_t handler, uint32_t trampoline);
 int process_send_signal(struct process *proc, uint32_t signum);
 void process_mark_signal_exit(struct process *proc, uint32_t signum);
 uint32_t process_deliver_signals(uint32_t frame_esp);

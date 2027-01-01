@@ -10,10 +10,10 @@ scope_limits:
   production_ready: false
   unproven:
     - "swap"
-    - "full_posix_signal_handlers_and_masks"
-    - "full_posix_io_multiplexing_and_async_disk_io"
+    - "full_posix_signals_nested_handlers_and_automatic_restart"
+    - "full_posix_io_multiplexing_async_writes_and_parallel_disk_transfers"
     - "smp_safe_scheduling"
-    - "crash_consistent_storage"
+    - "torn_sector_recovery_and_multi_operation_transactions"
     - "authenticated_logins_supplementary_groups_and_terminal_isolation"
     - "graphics"
     - "networking"
@@ -132,6 +132,11 @@ claim_status:
   file_permissions: "owner_primary_group_and_other_access_with_simplefs_and_userland_tests"
   primary_group: "gid_drop_and_persistence_with_userland_and_guest_disk_tests"
   ordered_overwrite: "single_write_under_atomic_sector_and_flush_model_with_simplefs_and_userland_tests"
+  signal_handlers: "masked_serial_delivery_of_int_term_chld_and_interrupted_waits_with_userland_test"
+  reusable_user_heap: "split_merge_reuse_and_tail_release_with_user_heap_and_userland_tests"
+  async_sector_reads: "single_positional_read_cancel_and_error_with_ata_read_and_userland_tests"
+  durable_updates: "flushed_directory_changes_under_atomic_sector_model_with_simplefs_and_userland_tests"
+  directory_reads: "at_most_one_read_per_directory_sector_per_search_with_simplefs_test"
   exit_reclamation: "64_child_heap_and_descriptor_cycles_with_userland_test"
   build_inventory: "guest_hashes_and_builder_versions_with_foundations_test"
   section_collection: "paired_links_and_elf_layout_with_link_and_userland_tests"
@@ -152,6 +157,8 @@ fast_gates:
 
 deep_gates:
   - "make test-deep"
+  - "make test-ata-read"
+  - "make test-user-heap"
   - "make test-foundations"
   - "make test-link"
   - "make test-vm"
@@ -243,15 +250,20 @@ routes:
       - "kernel/power.c"
       - "scripts/userland_test.sh"
       - "scripts/userland_driver.py"
+      - "scripts/userland_driver_test.py"
       - "scripts/guest_disk.sh"
       - "scripts/guest_disk_test.sh"
       - "scripts/upgrade_test.py"
+      - "scripts/ata_read_test.c"
+      - "scripts/user_heap_test.c"
       - "scripts/simplefs_host.c"
       - "scripts/simplefs_test.py"
       - "scripts/simplefs_test.sh"
     required_gates:
       - "make test"
       - "make test-userland"
+      - "make test-ata-read"
+      - "make test-user-heap"
       - "make test-simplefs"
       - "make test-guest-disk"
       - "make test-static-analysis"
@@ -334,8 +346,8 @@ routes:
 
 completed_mimo_tasks:
   - id: "waitpid-signals-pipes"
-    evidence: "make test-ipc"
-    scope: "WNOHANG and specific-child waitpid, minimal signal delivery, and blocking pipe create/read/write/EOF/broken-write behavior"
+    evidence: "make test-ipc test-userland"
+    scope: "WNOHANG and specific-child waitpid, signal masks, handlers and interrupted waits, and blocking pipe create/read/write/EOF/broken-write behavior"
 
 mimo_next_tasks:
   - id: "red-blue-fuzz-continuation"

@@ -45,6 +45,14 @@ int vfs_open(const char *path, uint32_t flags);
 int vfs_open_as(const char *path, uint32_t flags, uint32_t uid, uint32_t gid);
 int vfs_check_exec(const char *path, uint32_t uid, uint32_t gid);
 int vfs_chmod(const char *path, uint32_t mode, uint32_t uid);
+/* Positional read. No descriptor or user address is retained. */
+struct vfs_read_request {
+    struct block_read sector;
+    uint32_t first;
+    uint32_t length;
+};
+int vfs_start_read(int fd, uint32_t offset, uint32_t count,
+                   struct vfs_read_request *request);
 int vfs_read(int fd, void *buffer, uint32_t count);
 int vfs_write(int fd, const void *buffer, uint32_t count);
 int vfs_retain(int fd);

@@ -59,6 +59,27 @@ int kill(int pid, int signal) {
     return syscall3(SYS_KILL, (uint32_t)pid, (uint32_t)signal, 0);
 }
 
+/* Entered directly from the kernel with an ordinary i386 call frame. */
+static void signal_trampoline(int signum, sighandler_t handler) {
+    handler(signum);
+    (void)syscall3(SYS_SIGRETURN, 0, 0, 0);
+    __builtin_trap();
+}
+
+sighandler_t signal(int signum, sighandler_t handler) {
+    uint32_t old = (uint32_t)syscall3(SYS_SIGNAL, (uint32_t)signum,
+                                      (uint32_t)handler, (uint32_t)signal_trampoline);
+    return old >= USER_SPACE_END ? SIG_ERR : (sighandler_t)old;
+}
+
+int sigprocmask(int how, const sigset_t *set, sigset_t *oldset) {
+    return syscall3(SYS_SIGPROCMASK, (uint32_t)how, (uint32_t)set, (uint32_t)oldset);
+}
+
+sigset_t sigpending_mask(void) {
+    return (sigset_t)syscall3(SYS_SIGPENDING, 0, 0, 0);
+}
+
 int setpgid(int pid, int pgid) {
     return syscall3(SYS_SETPGID, (uint32_t)pid, (uint32_t)pgid, 0);
 }
@@ -107,6 +128,18 @@ int try_read(int fd, void *buffer, uint32_t count) {
 
 int try_write(int fd, const void *buffer, uint32_t count) {
     return syscall3(SYS_TRY_WRITE, (uint32_t)fd, (uint32_t)buffer, count);
+}
+
+int aio_read_start(int fd, uint32_t offset, uint32_t count) {
+    return syscall3(SYS_AIO_READ_START, (uint32_t)fd, offset, count);
+}
+
+int aio_read_result(void *buffer, uint32_t capacity) {
+    return syscall3(SYS_AIO_READ_RESULT, (uint32_t)buffer, capacity, 0);
+}
+
+int aio_read_cancel(void) {
+    return syscall3(SYS_AIO_READ_CANCEL, 0, 0, 0);
 }
 
 int write_all(int fd, const void *buffer, uint32_t count) {
@@ -482,6 +515,7 @@ const char *error_text(int error) {
         case SYSCALL_ENOMEM: return "out of memory";
         case SYSCALL_E2BIG:  return "argument list too long";
         case SYSCALL_EPIPE:  return "broken pipe";
+        case SYSCALL_EINTR:  return "interrupted by signal";
         case SYSCALL_ESRCH:  return "no such process";
         case SYSCALL_EBUSY:  return "file is in use";
         default:             return "unknown error";
@@ -507,31 +541,4 @@ int make_path(const char *name, char *out, uint32_t size) {
     }
     memcpy(out + start, name, length + 1);
     return 1;
-}
-
-static uint32_t heap_next;
-static uint32_t heap_limit;
-
-void *alloc(uint32_t size) {
-    uint32_t start;
-
-    if (heap_next == 0) {
-        heap_next = (uint32_t)syscall3(SYS_BRK, 0, 0, 0);
-        heap_limit = heap_next;
-    }
-    if (size == 0 || size > 0xFFFFFFFFu - 15u) {
-        return NULL;
-    }
-    size = (size + 15u) & ~15u;
-    if (size > heap_limit - heap_next) {
-        uint32_t wanted = heap_next + size;
-        if (wanted < heap_next ||
-            (uint32_t)syscall3(SYS_BRK, wanted, 0, 0) != wanted) {
-            return NULL;
-        }
-        heap_limit = wanted;
-    }
-    start = heap_next;
-    heap_next += size;
-    return (void *)start;
 }

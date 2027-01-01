@@ -39,6 +39,18 @@ int setgid(uint32_t gid);
 /* Only uid 0 can change identity. Dropping privileges is irreversible. */
 int setuid(uint32_t uid);
 int kill(int pid, int signal);
+
+/* SIGINT, SIGTERM and SIGCHLD. A caught signal interrupts a blocking call
+ * with EINTR. Another handler runs only after the first one returns. */
+typedef void (*sighandler_t)(int);
+typedef uint32_t sigset_t;
+#define SIG_DFL ((sighandler_t)SIGNAL_DEFAULT)
+#define SIG_IGN ((sighandler_t)SIGNAL_IGNORE)
+#define SIG_ERR ((sighandler_t)-1)
+sighandler_t signal(int signum, sighandler_t handler);
+/* Use 1u << signum. NULL set queries only. SIGKILL is never blocked. */
+int sigprocmask(int how, const sigset_t *set, sigset_t *oldset);
+sigset_t sigpending_mask(void);
 int setpgid(int pid, int pgid);
 int tcsetpgrp(int pgid);
 int sleep_ms(uint32_t milliseconds);
@@ -52,6 +64,12 @@ int write(int fd, const void *buffer, uint32_t count);
 /* Never wait for pipe capacity, pipe data or console input. */
 int try_read(int fd, void *buffer, uint32_t count);
 int try_write(int fd, const void *buffer, uint32_t count);
+/* One positional read at a time. A request of 1..AIO_READ_MAX bytes ends
+ * at the first sector boundary or EOF. It never changes the open offset.
+ * Result returns EAGAIN until ready. E2BIG and EFAULT allow a retry. */
+int aio_read_start(int fd, uint32_t offset, uint32_t count);
+int aio_read_result(void *buffer, uint32_t capacity);
+int aio_read_cancel(void);
 /* Writes everything or returns a negative error. */
 int write_all(int fd, const void *buffer, uint32_t count);
 int lseek(int fd, int32_t offset, uint32_t whence);
@@ -122,7 +140,10 @@ void report(const char *program, const char *subject, int error);
 /* Turn "note.txt" into "/note.txt". Returns 0 when it does not fit. */
 int make_path(const char *name, char *out, uint32_t size);
 
-/* Memory from the heap, never returned before exit. NULL when out of memory. */
+/* Single-threaded, 16-byte aligned heap. Do not mix with direct brk changes
+ * or call from a signal handler. Zero size and failed requests return NULL. */
 void *alloc(uint32_t size);
+/* Pass NULL or a live pointer from alloc, once. Reused storage is uninitialized. */
+void dealloc(void *ptr);
 
 #endif

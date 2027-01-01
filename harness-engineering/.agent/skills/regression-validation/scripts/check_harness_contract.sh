@@ -83,6 +83,11 @@ require_grep 'test-deep:.*test-foundations.*test-link' "$REPO_ROOT/Makefile"
 require_file "../user/usertests.c"
 require_file "../user/leaks.c"
 require_file "../scripts/guest_disk.sh"
+require_file "../scripts/ata_read_test.c"
+require_file "../scripts/user_heap_test.c"
+require_file "../user/lib/heap.c"
+require_grep 'test-deep:.*test-ata-read' "$REPO_ROOT/Makefile"
+require_grep 'test-deep:.*test-user-heap' "$REPO_ROOT/Makefile"
 require_file "../scripts/simplefs_host.c"
 require_file "../scripts/pipe_host.c"
 require_file "../scripts/upgrade_test.py"
@@ -122,6 +127,7 @@ require_grep 'test-deep:.*test-ipc' "$REPO_ROOT/Makefile"
 require_grep 'scripts/pipe_host[.]c' "$REPO_ROOT/scripts/ipc_test.sh"
 require_grep 'scripts/upgrade_test[.]py' "$REPO_ROOT/Makefile"
 for claim in io_readiness numeric_users file_permissions safe_copy shutdown shell_recovery disk_upgrade \
+    signal_handlers reusable_user_heap async_sector_reads durable_updates directory_reads \
     primary_group ordered_overwrite exit_reclamation build_inventory section_collection; do
   require_grep "^  $claim:.*test" "harness_profile.yaml"
 done

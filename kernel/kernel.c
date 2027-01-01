@@ -1528,6 +1528,19 @@ static __attribute__((noreturn)) void ipc_user_entry(void) {
         syscall_marker(SYSCALL_MARK_IPC_FAIL);
         while (1) {}
     }
+    uint32_t self = syscall3(SYS_GETPID, 0, 0, 0);
+    uint32_t term = 1u << SIGTERM;
+    if (syscall3(SYS_SIGPROCMASK, SIG_BLOCK, (uint32_t)&term, 0) ||
+        syscall3(SYS_KILL, self, SIGTERM, 0) ||
+        syscall3(SYS_SIGPENDING, 0, 0, 0) != term ||
+        syscall3(SYS_SIGNAL, SIGTERM, SIGNAL_IGNORE, 0) != SIGNAL_DEFAULT ||
+        syscall3(SYS_SIGPROCMASK, SIG_UNBLOCK, (uint32_t)&term, 0) ||
+        syscall3(SYS_KILL, self, SIGTERM, 0) ||
+        syscall3(SYS_SIGPENDING, 0, 0, 0) != 0 ||
+        syscall3(SYS_SIGNAL, SIGTERM, SIGNAL_DEFAULT, 0) != SIGNAL_IGNORE) {
+        syscall_marker(SYSCALL_MARK_IPC_FAIL);
+        while (1) {}
+    }
     syscall_marker(SYSCALL_MARK_SIGNAL_IGN);
 
     int read_fd = -1;

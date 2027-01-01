@@ -39,6 +39,16 @@ static int partition_read_sector(struct block_device *dev, uint32_t lba,
     return part->disk->read_sector(part->disk, part->start + lba, buffer);
 }
 
+static int partition_start_read(struct block_device *dev, uint32_t lba,
+                                struct block_read *request) {
+    const struct partition *part = dev->private_data;
+
+    if (!partition_range_valid(dev, lba, 1)) {
+        return BLKDEV_EINVAL;
+    }
+    return part->disk->start_read(part->disk, part->start + lba, request);
+}
+
 static int partition_write_sector(struct block_device *dev, uint32_t lba,
                                   const void *buffer) {
     const struct partition *part = dev->private_data;
@@ -107,6 +117,7 @@ struct block_device *partition_open_simplefs(struct block_device *disk) {
         root_device.write_sector = partition_write_sector;
         root_device.read_sectors = partition_read_sectors;
         root_device.write_sectors = partition_write_sectors;
+        root_device.start_read = disk->start_read ? partition_start_read : NULL;
         root_device.flush = disk->flush ? partition_flush : NULL;
         root_device.private_data = &root_partition;
         return &root_device;

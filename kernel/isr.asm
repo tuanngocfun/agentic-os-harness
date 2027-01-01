@@ -7,6 +7,7 @@ extern timer_handler
 extern timer_interrupt
 extern syscall_dispatch
 extern process_complete_context_switch
+extern process_deliver_signals
 extern exception_handler
 extern page_fault_dispatch
 extern exception_dispatch
@@ -258,6 +259,15 @@ isr_stub_33:
     push dword 33
     call isr_handler
     add esp, 4
+    ; PS/2 Ctrl-C may have queued SIGINT for the interrupted user task.
+    ; Deliver it before returning to an instruction which could block.
+    test byte [esp + 52], 3
+    jz .kernel
+    push esp
+    call process_deliver_signals
+    add esp, 4
+    jmp isr_stub_128.resume
+.kernel:
     RESTORE_FRAME
 
 global isr_stub_128
@@ -287,6 +297,7 @@ isr_stub_128:
     call syscall_dispatch
     add esp, 4
 
+.resume:
     test eax, eax
     jz .no_runnable_process
     mov esp, eax

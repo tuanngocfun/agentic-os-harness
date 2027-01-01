@@ -210,6 +210,9 @@ def scenario_main(machine):
     check_shell_input(machine)
     check_failed_launches(machine)
     check_failed_copy(machine)
+    expected = usertests_counts()
+    expect_equal("wc across file buffers", machine.run("wc usertests"), expected)
+    expect_equal("wc on synchronous pipe", machine.run("cat usertests | wc"), expected)
     expect("wc refuses files it would ignore",
            "usage" in machine.run("wc kept.txt readme.txt"))
 
@@ -224,15 +227,37 @@ def scenario_main(machine):
     expect("poll reports terminal EOF once",
            "ok   poll console EOF\n" in text, text)
 
+    machine.send(b"usertests signal-console\r")
+    machine.read_until(b"waiting for interrupt\r\n", 10)
+    machine.send(b"\x03")
+    text = machine.read_until(PROMPT, 10)
+    expect("foreground program handles Ctrl-C", "ok   caught Ctrl-C\n" in text, text)
+
+    machine.send(b"usertests signal-console\r")
+    machine.read_until(b"waiting for interrupt\r\n", 10)
+    machine.press("ctrl-c")
+    text = machine.read_until(PROMPT, 10)
+    expect("PS/2 Ctrl-C reaches the handler", "ok   caught Ctrl-C\n" in text, text)
+
     text = machine.run("usertests", 90)
     expect("usertests", "usertests: all passed" in text and "FAIL" not in text,
            "\n".join(line for line in text.splitlines()
                      if not line.startswith("ok ")))
 
-    for test in ("small writes are all or nothing", "select counts ready bits",
+    for test in ("async private across fork and cleared by exec",
+                 "async snapshot survives replacement and close",
+                 "small writes are all or nothing", "select counts ready bits",
                  "hangup cannot appear as a timeout on an infinite wait",
                  "poll wakes for the second descriptor before the deadline",
                  "dropped uid and same-user signal", "group range",
+                 "masked signals coalesce",
+                 "interrupted wait poll and sleep preserve child status",
+                 "masked child stays blocked and caught signal interrupts read",
+                 "exec resets caught signals and retains mask pending and ignore",
+                 "handler return restores masks and delivers deferred signal once",
+                 "kill bypasses mask and child handler preserves wait status",
+                 "4096 heap cycles reuse a pinned gap",
+                 "fork isolates heap metadata and data", "heap trim releases pages",
                  "64 exits release heap frames and descriptors",
                  "copies release space"):
         expect(test, f"ok   {test}" in text.splitlines(), "missing guest result")
@@ -294,6 +319,32 @@ def check_shell_restart(machine):
     expect_equal("Ctrl-C at the prompt keeps the new shell",
                  machine.run("echo alive"), "alive\n")
 
+    # A foreground subshell can ignore Ctrl-C. It must still be removed
+    # when its terminal owner dies and init has to start a new shell.
+    owner = re.search(r"^\s*(\d+) .* sh$", machine.run("ps"), re.M).group(1)
+    machine.send(b"usertests ignore-int-shell\r")
+    machine.read_until(BANNER, 10)
+    listing = machine.run("ps")
+    expect("foreground subshell active", listing.count(" sh\n") == 2, listing)
+    restart_shell(machine, "terminal owner loss", f"kill {owner}\r".encode())
+    listing = machine.run("ps")
+    expect("no ignored foreground job left", listing.count(" sh\n") == 1, listing)
+
+
+def read_foreground_pair(machine, completions):
+    """Require both the terminal echo and cat's reply under one deadline."""
+    deadline = time.monotonic() + 10
+    for source in ("terminal", "cat"):
+        while True:
+            line = machine.read_until(b"\r\n", deadline - time.monotonic())
+            if line == "line\n":
+                break
+            # The shell can reap a child between reading the command and
+            # starting cat. Only the jobs launched by this test may report.
+            if line not in completions:
+                raise Failure(f"expected line from {source}, got {line!r}")
+            completions.remove(line)
+
 
 def check_terminal_handover(machine):
     """Readers get their input on a busy CPU.
@@ -301,13 +352,18 @@ def check_terminal_handover(machine):
     This cannot prove that a job owns the terminal before it reads: without the
     shell's gate the job loses that race too rarely to show up here.
     """
+    completions = set()
     for _ in range(3):
-        machine.run("crash segments &")
-    for number in range(20):
+        output = machine.run("crash segments &")
+        job = re.search(r"^\[([1-9][0-9]*)\]$", output, re.M)
+        if not job:
+            raise Failure(f"missing background job ID in {output!r}")
+        completions.add(f"[{job.group(1)}] done\n")
+    for _ in range(20):
         machine.send(b"cat\r")
         machine.read_until(b"cat\r\n", 10)
         machine.send(b"line\r")
-        machine.read_until(b"line\r\nline\r\n", 10)
+        read_foreground_pair(machine, completions)
         machine.send(b"\x04")
         machine.read_until(b"> ", 10)
     print("[PASS] 20 foreground readers got their input under load",
@@ -597,6 +653,14 @@ def check_groups(machine):
     expect_equal("remove temporary program", machine.run("rm groupid"), "")
 
 
+def usertests_counts():
+    # Count a multi-sector ELF independently, using wc's three separators.
+    with open("build/user/usertests", "rb") as program:
+        data = program.read()
+    words = len(re.findall(rb"[^ \t\n]+", data))
+    return f"{data.count(bytes([10]))} {words} {len(data)}\n"
+
+
 def scenario_repeated_commands(machine):
     """Measure full serial command round trips. Time is diagnostic only."""
     boot(machine)
@@ -605,7 +669,8 @@ def scenario_repeated_commands(machine):
     expect("free reports both memory and disk", len(initial) == 2, initial)
     expect_equal("create a copy to replace", machine.run("cp readme.txt dest"), "")
     for command, result in (("id", "uid=0\n"), ("echo bench >> log", ""),
-                            ("cp readme.txt dest", "")):
+                            ("cp readme.txt dest", ""),
+                            ("wc usertests", usertests_counts())):
         expect_equal("warm up " + command, machine.run(command), result)
         samples = []
         for _ in range(100):
@@ -680,11 +745,39 @@ def scenario_overwrite_error(machine):
     power_off(machine)
 
 
+def scenario_append_error(machine):
+    """The directory sector was written, but its flush failed."""
+    boot(machine)
+    expect_equal("create a durable copy", machine.run("cp readme.txt durable"), "")
+    expect_equal("failed append publication reaches the writer",
+                 machine.run("echo whole line >> durable"), "write error: input/output error\n")
+    expect_equal("retry flush on the same disk", machine.run("sync"), "")
+    expect_equal("sync alone cannot restore the allocation map",
+                 machine.run("cat durable"), "sh: cat: input/output error\n")
+    machine.send(b"reboot\r")
+    expect_equal("reboot after uncertain append", machine.wait_exit(), 0)
+    machine.wait_marker("SYSTEM_RESTART")
+
+
+def scenario_append_recovery(machine):
+    boot(machine)
+    machine.wait_marker("ROOT_DISK_OK")
+    with open("user/root/readme.txt", encoding="utf-8") as source:
+        expected = source.read() + "whole line\n"
+    expect_equal("remount recovers the flushed append", machine.run("cat durable"), expected)
+    expect_equal("append after remount", machine.run("echo next >> durable"), "")
+    expect_equal("remount allows further changes", machine.run("cat durable"), expected + "next\n")
+    power_off(machine)
+
+
 def scenario_read_error(machine):
     """From the first sync on, readme.txt and the last entries are unreadable."""
     boot(machine)
-    machine.run("echo old > copy.txt")
-    machine.run("sync")
+    expect_equal("prepare read fault fixture", machine.run("echo old > copy.txt"), "")
+    expect_equal("trigger read faults after sync", machine.run("sync"), "")
+    expect_equal("async read propagates a disk error",
+                 machine.run("usertests aio-error"),
+                 "ok   async data error reaches caller\n")
     for command in ("ls", "cat readme.txt", "wc readme.txt",
                     "hexdump readme.txt", "cp readme.txt copy.txt"):
         text = machine.run(command)
@@ -699,6 +792,8 @@ def scenario_flush_error(machine, command):
     """A failed final flush must return to the same shell and allow retry."""
     boot(machine)
     expect_equal("write before flush", machine.run("echo retry > dirty"), "")
+    expect_equal("dirty the device with an unpublished append",
+                 machine.run("echo >> dirty"), "write error: input/output error\n")
     expect_equal(f"{command} reports a failed flush", machine.run(command),
                  f"sh: {command}: input/output error\n")
     log = machine.kernel_text().splitlines()
@@ -770,6 +865,8 @@ SCENARIOS = {
     "write-error": scenario_write_error,
     "read-error": scenario_read_error,
     "overwrite-error": scenario_overwrite_error,
+    "append-error": scenario_append_error,
+    "append-recovery": scenario_append_recovery,
     "flush-reboot": lambda guest: scenario_flush_error(guest, "reboot"),
     "flush-poweroff": lambda guest: scenario_flush_error(guest, "poweroff"),
     "first-launch": scenario_first_launch,

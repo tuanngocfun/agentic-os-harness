@@ -403,6 +403,7 @@ static uint32_t syscall_exec(uint32_t path_ptr,
 
     old_process_cr3 = current->cr3;
     process_fd_close_on_exec(current);
+    process_signal_exec(current);
     exec_adopt_image(current, &image, kernel_path);
 
     paging_switch_directory(image.cr3);
@@ -789,6 +790,63 @@ static uint32_t syscall_tcsetpgrp(struct process *current, uint32_t pgid) {
     return SYSCALL_SUCCESS;
 }
 
+static uint32_t syscall_aio_start(struct process *current, int fd,
+                                  uint32_t offset, uint32_t count) {
+    enum process_fd_kind kind;
+    int handle;
+    if (current->async_read) {
+        return SYSCALL_EBUSY;
+    }
+    if (!count || count > AIO_READ_MAX) {
+        return SYSCALL_EINVAL;
+    }
+    if (process_fd_get(current, fd, &kind, &handle) != VFS_SUCCESS ||
+        kind != PROCESS_FD_VFS) {
+        return SYSCALL_EBADF;
+    }
+    struct vfs_read_request *request = kmalloc(sizeof(*request));
+    if (!request) {
+        return SYSCALL_ENOMEM;
+    }
+    int status = vfs_start_read(handle, offset, count, request);
+    if (status != VFS_SUCCESS) {
+        kfree(request);
+        return syscall_from_vfs_status(status);
+    }
+    current->async_read = request;
+    return SYSCALL_SUCCESS;
+}
+
+static uint32_t syscall_aio_result(struct process *current, uint32_t buffer,
+                                   uint32_t capacity) {
+    struct vfs_read_request *request = current->async_read;
+    if (!request) {
+        return SYSCALL_EINVAL;
+    }
+    if (request->sector.status == BLKDEV_PENDING) {
+        ata_poll_read();
+        if (request->sector.status == BLKDEV_PENDING) {
+            return SYSCALL_EAGAIN;
+        }
+    }
+    if (request->sector.status != BLKDEV_SUCCESS) {
+        process_discard_read(current);
+        return SYSCALL_EIO;
+    }
+    uint32_t size = request->length;
+    if (capacity < size) {
+        return SYSCALL_E2BIG;
+    }
+    if (size) {
+        int status = copy_to_user(buffer, request->sector.data + request->first, size);
+        if (status != UACCESS_SUCCESS) {
+            return status == UACCESS_ENOMEM ? SYSCALL_ENOMEM : SYSCALL_EFAULT;
+        }
+    }
+    process_discard_read(current);
+    return size;
+}
+
 static uint32_t syscall_poll(struct process *current, uint32_t user_fds,
                              uint32_t count, int32_t timeout_ms,
                              struct syscall_dispatch_control *control) {
@@ -845,12 +903,51 @@ static int is_ring3(uint32_t caller_cs) {
     return (caller_cs & 0x03) == 0x03;
 }
 
+static uint32_t syscall_sigprocmask(struct process *proc, uint32_t how,
+                                    uint32_t set, uint32_t oldset) {
+    uint32_t before = proc->signals.mask;
+    uint32_t after = before;
+    uint32_t bits;
+
+    /* Copy input before writing the result so both pointers can alias.
+     * A failed copy in either direction must leave the mask unchanged. */
+    if (set) {
+        if (copy_from_user(&bits, set, sizeof(bits)) != UACCESS_SUCCESS) {
+            return SYSCALL_EFAULT;
+        }
+        switch (how) {
+            case SIG_BLOCK:   after |= bits; break;
+            case SIG_UNBLOCK: after &= ~bits; break;
+            case SIG_SETMASK: after = bits; break;
+            default: return SYSCALL_EINVAL;
+        }
+    }
+    if (oldset && copy_to_user(oldset, &before, sizeof(before)) != UACCESS_SUCCESS) {
+        return SYSCALL_EFAULT;
+    }
+    proc->signals.mask = after & SIG_MASKABLE;
+    return SYSCALL_SUCCESS;
+}
+
 /* System calls the shell and its programs rely on. Ring 3 is checked already. */
 static uint32_t syscall_userland(uint32_t syscall_num, uint32_t arg1,
                                  uint32_t arg2, uint32_t arg3,
                                  struct process *current,
                                  struct syscall_dispatch_control *control) {
     switch (syscall_num) {
+        case SYS_SIGPROCMASK:
+            return syscall_sigprocmask(current, arg1, arg2, arg3);
+        case SYS_SIGNAL:
+            return process_signal_install(current, arg1, arg2, arg3);
+        case SYS_SIGRETURN:
+            if (!control || !control->frame || !current->signals.active) {
+                return SYSCALL_EINVAL;
+            }
+            *control->frame = current->signals.saved_frame;
+            current->signals.mask = current->signals.saved_mask;
+            current->signals.active = 0;
+            /* syscall_dispatch writes this value into the resumed EAX. */
+            return control->frame->eax;
         case SYS_DUP2: {
             int fd = process_fd_duplicate(current, (int)arg1, (int)arg2);
             return fd < 0 ? syscall_from_vfs_status(fd) : (uint32_t)fd;
@@ -863,6 +960,16 @@ static uint32_t syscall_userland(uint32_t syscall_num, uint32_t arg1,
             return syscall_unlink(arg1, current->uid);
         case SYS_COPYFILE:
             return syscall_copyfile(arg1, arg2, current->uid, current->gid);
+        case SYS_AIO_READ_START:
+            return syscall_aio_start(current, (int)arg1, arg2, arg3);
+        case SYS_AIO_READ_RESULT:
+            return syscall_aio_result(current, arg1, arg2);
+        case SYS_AIO_READ_CANCEL:
+            if (!current->async_read) {
+                return SYSCALL_EINVAL;
+            }
+            process_discard_read(current);
+            return SYSCALL_SUCCESS;
         case SYS_POLL:
             return syscall_poll(current, arg1, arg2, (int32_t)arg3, control);
         case SYS_CHMOD:
@@ -1633,7 +1740,8 @@ static uint32_t syscall_handle(uint32_t syscall_num,
                 return SYSCALL_ESRCH;
             }
 
-            if (arg2 == 0 || arg2 >= NSIG) {
+            if (arg2 >= NSIG ||
+                (arg2 != SIGKILL && !(SIG_MASKABLE & (1u << arg2)))) {
                 return SYSCALL_EINVAL;
             }
 
@@ -1665,11 +1773,17 @@ static uint32_t syscall_handle(uint32_t syscall_num,
             return current->pending_signals;
         }
 
+        case SYS_SIGPROCMASK:
+        case SYS_SIGNAL:
+        case SYS_SIGRETURN:
         case SYS_DUP2:
         case SYS_LSEEK:
         case SYS_READDIR:
         case SYS_UNLINK:
         case SYS_COPYFILE:
+        case SYS_AIO_READ_START:
+        case SYS_AIO_READ_RESULT:
+        case SYS_AIO_READ_CANCEL:
         case SYS_POLL:
         case SYS_CHMOD:
         case SYS_GETUID:

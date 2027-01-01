@@ -2,7 +2,8 @@
 #include "ulib.h"
 
 int main(int argc, char **argv) {
-    static char buffer[512];
+    /* Batch four file sectors per lookup. Keep streams at 512 bytes. */
+    char buffer[2048];
     uint32_t lines = 0;
     uint32_t words = 0;
     uint32_t bytes = 0;
@@ -24,7 +25,7 @@ int main(int argc, char **argv) {
             return 1;
         }
     }
-    while ((count = read(fd, buffer, sizeof(buffer))) > 0) {
+    while ((count = read(fd, buffer, argc > 1 ? sizeof(buffer) : 512)) > 0) {
         bytes += (uint32_t)count;
         for (int i = 0; i < count; i++) {
             char c = buffer[i];
