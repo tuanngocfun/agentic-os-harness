@@ -27,19 +27,26 @@ def launch(qemu, directory, node, wire, capture):
     return Machine(cmd, log, mon, pass_fds=(wire.fileno(),))
 
 
+def display(node, data):
+    # Prefix output and quote control bytes on the host terminal.
+    text = "".join(chr(c) if 32 <= c <= 126 else f"\\x{c:02x}" for c in data)
+    print(f"[{node}] {text}", flush=True)
+
+
 def interactive(a, b):
     print("Private link. Prefix commands with 1 or 2. Ctrl-D closes both guests.")
     print("For example, enter '2 udp echo 7000', then '1 echo hello | udp ask 2 7000'.", flush=True)
     sources = {guest.process.stdout: str(i) for i, guest in enumerate((a, b), 1)}
+    pending = {stream: b"" for stream in sources}
     while sources:
         ready = select.select([sys.stdin, *sources], [], [])[0]
         for source in ready:
             if source is sys.stdin:
-                line = sys.stdin.buffer.readline()
+                line = sys.stdin.buffer.raw.readline()
                 if not line:
                     return
                 if line[:2] not in (b"1 ", b"2 "):
-                    print("Use 1 COMMAND or 2 COMMAND.")
+                    print("Use 1 COMMAND or 2 COMMAND.", flush=True)
                     continue
                 guest = a if line.startswith(b"1 ") else b
                 if guest.process.stdout in sources:
@@ -47,10 +54,21 @@ def interactive(a, b):
             else:
                 data = os.read(source.fileno(), 4096)
                 if not data:
-                    print(f"Guest {sources.pop(source)} stopped.")
-                else:
-                    sys.stdout.buffer.write(data)
-                    sys.stdout.buffer.flush()
+                    print(f"Guest {sources.pop(source)} stopped.", flush=True)
+                    continue
+                # The two consoles can become ready between any two bytes.
+                # Keep unfinished lines private to the guest that wrote them.
+                pending[source] += data
+                while b"\n" in pending[source]:
+                    line, pending[source] = pending[source].split(b"\n", 1)
+                    display(sources[source], line.rstrip(b"\r"))
+                if pending[source].endswith(b"> "):
+                    if len(pending[source]) > 2:
+                        display(sources[source], pending[source][:-2])
+                    pending[source] = b""
+                elif len(pending[source]) >= 4096:
+                    display(sources[source], pending[source])
+                    pending[source] = b""
 
 
 def valid_checksum(data):
@@ -130,6 +148,8 @@ def exercise(a, b):
     expect_equal("send from the second shell", b.run(f"echo {word} | udp send 1 7400"), "")
     expect_equal("receiver finished", a.read_until(b"> ", 5), "> ")
     expect_equal("first shell reads redirected bytes", a.run("cat inbox"), word + "\n")
+    expect_equal("oversize input is refused without sending",
+                 a.run("cat usertests | udp send 2 7400"), "udp: message exceeds 512 bytes\n")
     expect_equal("missing neighbor times out", a.run("udp send 3 7400 undelivered"),
                  "udp: timeout\n")
     for guest in (a, b):
