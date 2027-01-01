@@ -407,24 +407,66 @@ static void test_supplementary_groups(void) {
 /* A job in the background must not take what is typed at the shell. */
 static void test_background_input(void) {
     uint32_t status = 1;
+    int parent = getpid();
     int child = fork();
 
     if (child == 0) {
         char byte;
         struct pollfd input = {STDIN, POLLIN, 0};
 
-        (void)setpgid(0, 0);
-        exit((is_error(read(STDIN, &byte, 1), SYSCALL_EIO) ? 0 : 1) +
-             (is_error(syscall3(SYS_GETCHAR, 0, 0, 0), SYSCALL_EIO) ? 0 : 2) +
-             (poll(&input, 1, 0) == 1 && input.revents == POLLERR ? 0 : 4));
+        struct pollfd output = {STDOUT, POLLOUT, 0};
+        if (setpgid(0, 0) != 0) {
+            exit(255);
+        }
+        int result = 0;
+        if (!is_error(read(STDIN, &byte, 1), SYSCALL_EIO) ||
+            !is_error(try_read(STDIN, &byte, 1), SYSCALL_EIO)) {
+            result |= 1;
+        }
+        if (!is_error(syscall3(SYS_GETCHAR, 0, 0, 0), SYSCALL_EIO)) {
+            result |= 2;
+        }
+        if (poll(&input, 1, 0) != 1 || input.revents != POLLERR ||
+            poll(&output, 1, 0) != 1 || output.revents != POLLERR) {
+            result |= 4;
+        }
+        if (!is_error(write(STDOUT, "x", 1), SYSCALL_EIO) ||
+            !is_error(try_write(STDERR, "x", 1), SYSCALL_EIO) ||
+            !is_error(syscall3(SYS_PUTS, (uint32_t)"x", 0, 0), SYSCALL_EIO) ||
+            !is_error(syscall3(SYS_CLEAR, 0, 0, 0), SYSCALL_EIO)) {
+            result |= 8;
+        }
+        if (!is_error(setpgid(0, parent), SYSCALL_EPERM) ||
+            !is_error(tcsetpgrp(0), SYSCALL_EPERM)) {
+            result |= 16;
+        }
+        exit(result);
     }
-    (void)waitpid(child, &status, 0);
+    if (child <= 0 || waitpid(child, &status, 0) != child) {
+        check("background child reaped", 0);
+        return;
+    }
     check("background read is refused",
           WIFEXITED(status) && (WEXITSTATUS(status) & 1) == 0);
     check("background key poll is refused",
           WIFEXITED(status) && (WEXITSTATUS(status) & 2) == 0);
     check("background poll reports a terminal error",
           WIFEXITED(status) && (WEXITSTATUS(status) & 4) == 0);
+    check("background output and clear are refused",
+          WIFEXITED(status) && (WEXITSTATUS(status) & 8) == 0);
+    check("background child cannot join foreground or take ownership",
+          WIFEXITED(status) && (WEXITSTATUS(status) & 16) == 0);
+
+    int own = fork_job(0, 1);
+    if (!own) {
+        exit(1);
+    }
+    int join = fork_job(parent, 0);
+    if (!join) {
+        exit(1);
+    }
+    check("only a controller launches a foreground job",
+          is_error(own, SYSCALL_EPERM) && is_error(join, SYSCALL_EPERM));
 }
 
 /* More data than a pipe holds, so both ends must block and wake each other. */
@@ -939,6 +981,64 @@ static int child_blocked(int pid) {
         (void)yield();
     }
     return 0;
+}
+
+static void test_revoked_reader(void) {
+    uint32_t status = 1;
+    int child = fork();
+    if (!child) {
+        char byte = 'q';
+        /* A retry by read() would mask an incorrect EAGAIN on wakeup. */
+        int n = syscall3(SYS_READ, STDIN, (uint32_t)&byte, 1);
+        exit(is_error(n, SYSCALL_EIO) && byte == 'q' ? 0 : 1);
+    }
+    int ok = child > 0 && child_blocked(child) && setpgid(child, 0) == 0;
+    int result = 0;
+    for (int n = 0; ok && n < 100; n++) {
+        result = waitpid(child, &status, WNOHANG);
+        if (result != 0) {
+            break;
+        }
+        sleep_ms(10);
+    }
+    if (child > 0 && !result) {
+        (void)kill(child, SIGKILL);
+        (void)waitpid(child, &status, 0);
+    }
+    check("blocked reader loses access on group change",
+          ok && result == child && status == 0);
+}
+
+/* The host kills our shell after observing the first line in a file.
+ * Check the ownerless interval before init starts its next shell. */
+static int orphan_console(void) {
+    struct sys_procinfo info;
+    uint32_t self = (uint32_t)getpid();
+    char byte;
+    printf("watching\n");
+    for (int n = 0; n < 500; n++) {
+        int orphan = 0;
+        for (uint32_t i = 0; procinfo(i, &info) == 0; i++) {
+            if (info.pid == self && !info.parent_pid) {
+                orphan = 1;
+            }
+            if (!strcmp(info.name, "sh")) {
+                orphan = 0;
+                break;
+            }
+        }
+        if (orphan) {
+            if (!is_error(tcsetpgrp(0), SYSCALL_EPERM) ||
+                !is_error(try_read(STDIN, &byte, 1), SYSCALL_EIO) ||
+                !is_error(write(STDERR, "x", 1), SYSCALL_EIO)) {
+                return 1;
+            }
+            printf("detached\n");
+            return 0;
+        }
+        sleep_ms(10);
+    }
+    return 1;
 }
 
 static void test_signals(void) {
@@ -1458,6 +1558,9 @@ int main(int argc, char **argv) {
         }
         return 1;
     }
+    if (argc == 2 && strcmp(argv[1], "orphan-console") == 0) {
+        return orphan_console();
+    }
     if (argc == 2 && strcmp(argv[1], "signal-console") == 0) {
         return test_signal_console();
     }
@@ -1475,6 +1578,7 @@ int main(int argc, char **argv) {
     test_credentials();
     test_supplementary_groups();
     test_background_input();
+    test_revoked_reader();
     test_pipe_stream();
     test_pipe_readers();
     test_async_read();

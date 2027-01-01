@@ -854,13 +854,23 @@ void process_begin_console_wait(struct process *proc, uint32_t buffer,
     proc->blocked_count = count;
 }
 
-void process_wake_console_reader(void) {
-    uint32_t foreground = console_get_foreground();
+/* No group owns input between shells. The controller can still report
+ * launch failures while a job is in the foreground, and init can report
+ * errors while restarting the shell. */
+int process_may_read_console(const struct process *proc) {
+    return proc && proc->pgid && proc->pgid == console_get_foreground();
+}
 
+int process_may_write_console(const struct process *proc) {
+    return proc && (proc->is_protected || proc->controls_terminal ||
+                    process_may_read_console(proc));
+}
+
+void process_wake_console_reader(void) {
     for (int i = 0; i < MAX_PROCESSES; i++) {
         if (process_table[i].state == PROCESS_BLOCKED &&
             process_table[i].block_reason == BLOCK_CONSOLE_READ &&
-            (foreground == 0 || process_table[i].pgid == foreground)) {
+            process_may_read_console(&process_table[i])) {
             scheduler_wake(&process_table[i]);
             return;
         }
@@ -890,11 +900,12 @@ static int poll_events(const struct process *proc, int fd, int events) {
         return events & (POLLIN | POLLOUT);
     }
     if (kind == PROCESS_FD_CONSOLE) {
-        int result = events & POLLOUT;
-        uint32_t foreground = console_get_foreground();
-
+        int result = 0;
+        if (events & POLLOUT) {
+            result |= process_may_write_console(proc) ? POLLOUT : POLLERR;
+        }
         if (events & POLLIN) {
-            if (foreground && proc->pgid != foreground) {
+            if (!process_may_read_console(proc)) {
                 result |= POLLERR;
             } else if (console_readable()) {
                 result |= POLLIN;
@@ -929,6 +940,10 @@ void process_wake_sleepers(uint32_t now) {
 
         if (proc->block_reason == BLOCK_SLEEP && expired) {
             proc->block_reason = BLOCK_NONE;
+            scheduler_wake(proc);
+        } else if (proc->block_reason == BLOCK_CONSOLE_READ &&
+                   !process_may_read_console(proc)) {
+            /* Revoked readers must finish even when nobody types again. */
             scheduler_wake(proc);
         } else if (proc->block_reason == BLOCK_POLL) {
             /* Sample at 100 Hz. A blocked task stays asleep until ready. */
@@ -965,7 +980,10 @@ static void process_complete_console_read(struct process *proc) {
     if (proc->block_reason != BLOCK_CONSOLE_READ) {
         return;
     }
-    result = console_read((void *)proc->blocked_buffer, proc->blocked_count);
+    /* A group change can happen between wakeup and this copy. */
+    result = process_may_read_console(proc)
+        ? console_read((void *)proc->blocked_buffer, proc->blocked_count)
+        : (int)SYSCALL_EIO;
     if (proc->esp) {
         ((struct interrupt_frame *)proc->esp)->eax =
             result == CONSOLE_WOULD_BLOCK ? SYSCALL_EAGAIN : (uint32_t)result;

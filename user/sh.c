@@ -203,43 +203,14 @@ static void describe_end(const char *name, uint32_t status) {
     }
 }
 
-/*
- * The first process of a foreground job waits at the gate until the job owns
- * the terminal, because reading from it earlier fails. The gate is a pipe that
- * nobody writes to: closing it lets the reader through.
- */
-static void wait_at_gate(int gate[2]) {
-    char unused;
-
-    (void)close(gate[1]);
-    (void)read(gate[0], &unused, 1);
-    (void)close(gate[0]);
-}
-
-static void close_gate(int gate[2]) {
-    if (gate[0] >= 0) {
-        (void)close(gate[0]);
-        (void)close(gate[1]);
-        gate[0] = -1;
-        gate[1] = -1;
-    }
-}
-
 static void run_pipeline(const struct pipeline *pipeline) {
     int pids[MAX_STAGES];
-    int gate[2] = {-1, -1};
     int started = 0;
     int group = 0;
     int previous_read = -1;
     int takes_terminal = job_control && !pipeline->background;
     /* Without job control Ctrl-C has to reach the shell and its job alike. */
     int own_group = job_control || pipeline->background;
-
-    if (takes_terminal && pipe(gate) < 0) {
-        /* Start without a gate, or `kill` could not end what holds the pipes. */
-        gate[0] = -1;
-        gate[1] = -1;
-    }
 
     for (int i = 0; i < pipeline->count; i++) {
         int fds[2] = {-1, -1};
@@ -253,15 +224,10 @@ static void run_pipeline(const struct pipeline *pipeline) {
                 break;
             }
         }
-        pid = fork();
+        /* The first child owns its group before it can touch the terminal.
+         * Nested foreground shells keep their inherited group. */
+        pid = own_group ? fork_job(group, takes_terminal && !started) : fork();
         if (pid == 0) {
-            /* Parent and child both set the group, so neither can be late. */
-            if (own_group) {
-                (void)setpgid(0, group);
-            }
-            if (gate[0] >= 0) {
-                wait_at_gate(gate);
-            }
             if (previous_read >= 0) {
                 (void)dup2(previous_read, STDIN);
                 (void)close(previous_read);
@@ -287,19 +253,11 @@ static void run_pipeline(const struct pipeline *pipeline) {
         if (group == 0) {
             group = pid;
         }
-        if (own_group) {
-            (void)setpgid(pid, group);
-        }
-        if (started == 0 && takes_terminal) {
-            (void)tcsetpgrp(group);
-            close_gate(gate);
-        }
         pids[started++] = pid;
     }
     if (previous_read >= 0) {
         (void)close(previous_read);
     }
-    close_gate(gate);
 
     if (started < pipeline->count) {
         /* Half a pipeline is useless and might never end by itself. */

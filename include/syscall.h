@@ -76,7 +76,8 @@ struct process *process_spawn_kernel(const char *path);
 #define SYS_UDP_SEND  58
 #define SYS_UDP_RECV  59
 #define SYS_UDP_CLOSE 60
-#define SYS_MAX     60
+#define SYS_FORK_JOB 61
+#define SYS_MAX     61
 
 #define GFX_WIDTH  320u
 #define GFX_HEIGHT 200u

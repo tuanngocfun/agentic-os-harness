@@ -255,6 +255,13 @@ def scenario_main(machine):
                  "bad groups leave credentials unchanged",
                  "only root can replace or clear groups",
                  "root clears supplementary groups",
+                 "background read is refused",
+                 "background key poll is refused",
+                 "background poll reports a terminal error",
+                 "background output and clear are refused",
+                 "background child cannot join foreground or take ownership",
+                 "only a controller launches a foreground job",
+                 "blocked reader loses access on group change",
                  "masked signals coalesce",
                  "interrupted wait poll and sleep preserve child status",
                  "masked child stays blocked and caught signal interrupts read",
@@ -335,6 +342,21 @@ def check_shell_restart(machine):
     listing = machine.run("ps")
     expect("no ignored foreground job left", listing.count(" sh\n") == 1, listing)
 
+    # A background writer can log to a file during the restart. Input
+    # queued for its old shell must never run under the new owner.
+    owner = re.search(r"^\s*(\d+) .* sh$", machine.run("ps"), re.M).group(1)
+    machine.run("usertests orphan-console > tty.log &")
+    deadline = time.monotonic() + 4
+    while machine.run("cat tty.log") != "watching\n":
+        if time.monotonic() > deadline:
+            raise Failure("background file output never arrived")
+        time.sleep(0.02)
+    restart_shell(machine, "ownerless terminal",
+                  f"kill {owner}\recho stale >> tty.log\r".encode())
+    expect_equal("orphan cannot claim terminal and queued input is discarded",
+                 machine.run("cat tty.log"), "watching\ndetached\n")
+    machine.run("rm tty.log")
+
 
 def read_foreground_pair(machine, completions):
     """Require both the terminal echo and cat's reply under one deadline."""
@@ -352,11 +374,7 @@ def read_foreground_pair(machine, completions):
 
 
 def check_terminal_handover(machine):
-    """Readers get their input on a busy CPU.
-
-    This cannot prove that a job owns the terminal before it reads: without the
-    shell's gate the job loses that race too rarely to show up here.
-    """
+    """Exercise repeated foreground handover under competing CPU load."""
     completions = set()
     for _ in range(3):
         output = machine.run("crash segments &")
@@ -448,12 +466,14 @@ def check_failed_launches(machine):
     clean = "3 descriptors, 6 pipes\n"
     expect_equal("nothing leaked so far", machine.run("leaks"), clean)
 
-    # Hold 7 of the kernel's 8 pipes, so that only the gate pipe fits.
+    # One pipe is now enough for a two-stage foreground job. A third
+    # stage still requires another pipe, so verify partial launch cleanup.
     machine.run("sleep 60000 | sleep 60000 | sleep 60000 | sleep 60000 | "
                 "sleep 60000 | sleep 60000 &")
     machine.run("sleep 60000 | sleep 60000 | sleep 60000 &")
+    expect_equal("pipeline uses the last free pipe", machine.run("echo x | cat"), "x\n")
     for _ in range(10):
-        text = machine.run("echo x | cat")
+        text = machine.run("echo x | cat | cat")
         if text != "sh: pipe: too many open files\n":
             raise Failure(f"launch without pipes: {text!r}")
         expect_equal("a launch without pipes leaks nothing",

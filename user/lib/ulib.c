@@ -41,6 +41,10 @@ int fork(void) {
     return syscall3(SYS_FORK, 0, 0, 0);
 }
 
+int fork_job(int group, int foreground) {
+    return syscall3(SYS_FORK_JOB, (uint32_t)group, (uint32_t)foreground, 0);
+}
+
 int exec(const char *path, char *const argv[]) {
     return syscall3(SYS_EXEC, (uint32_t)path, (uint32_t)argv, 0);
 }

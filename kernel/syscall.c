@@ -496,19 +496,12 @@ static uint32_t syscall_block(struct process *current,
     return SYSCALL_SUCCESS;
 }
 
-/* A background job must not steal what is typed at the shell. */
-static int may_read_console(const struct process *current) {
-    uint32_t foreground = console_get_foreground();
-
-    return foreground == 0 || (current && current->pgid == foreground);
-}
-
 static uint32_t syscall_console_read(struct process *current,
                                      uint32_t buffer_ptr, uint32_t count,
                                      struct syscall_dispatch_control *control) {
     int result;
 
-    if (!may_read_console(current)) {
+    if (!process_may_read_console(current)) {
         return SYSCALL_EIO;
     }
     result = console_read((void *)buffer_ptr, count);
@@ -588,6 +581,9 @@ static uint32_t syscall_write(uint32_t fd, uint32_t buffer_ptr,
                             (uint32_t)status;
     }
     if (kind == PROCESS_FD_CONSOLE) {
+        if (!process_may_write_console(current)) {
+            return SYSCALL_EIO;
+        }
         /* Interrupts are off here, so cap how long one write can take. */
         if (count > CONSOLE_WRITE_MAX) {
             count = CONSOLE_WRITE_MAX;
@@ -756,18 +752,27 @@ static uint32_t syscall_sysinfo(uint32_t info_ptr) {
         SYSCALL_SUCCESS : SYSCALL_EFAULT;
 }
 
-/* A process may move itself or its own children, as POSIX setpgid does. */
+/* Only a parent can assemble its children into a pipeline. A leader
+ * remains identifiable until reap, even if stage one finishes early. */
+static int child_group(const struct process *parent, uint32_t group) {
+    struct process *leader = process_get_by_pid(group);
+    return leader && leader->parent_pid == parent->pid && leader->pgid == group;
+}
+
 static uint32_t syscall_setpgid(const struct process *current, uint32_t pid,
                                 uint32_t pgid) {
     struct process *target = process_get_by_pid(pid ? pid : current->pid);
 
-    if (!target || (target != current && target->parent_pid != current->pid)) {
+    if (!target || target->state == PROCESS_ZOMBIE ||
+        (target != current && target->parent_pid != current->pid)) {
         return SYSCALL_ESRCH;
     }
-    if (target->is_protected) {
+    uint32_t next = pgid ? pgid : target->pid;
+    if (target->is_protected || target->controls_terminal ||
+        (next != target->pgid && next != target->pid &&
+         (target == current || !child_group(current, next)))) {
         return SYSCALL_EPERM;
     }
-    uint32_t next = pgid ? pgid : target->pid;
     if (next != target->pgid) {
         (void)console_graphics_close(target);
         target->pgid = next;
@@ -775,25 +780,19 @@ static uint32_t syscall_setpgid(const struct process *current, uint32_t pid,
     return SYSCALL_SUCCESS;
 }
 
-/*
- * The first caller that has the terminal owns it; only the owner may hand the
- * foreground to other groups, so a job cannot grab the terminal for itself.
- */
 static uint32_t syscall_tcsetpgrp(struct process *current, uint32_t pgid) {
-    uint32_t foreground = console_get_foreground();
-
-    if (!current->controls_terminal && foreground != 0 &&
-        foreground != current->pgid) {
-        return SYSCALL_EPERM;
-    }
     if (!current->controls_terminal) {
-        for (uint32_t i = 0; process_at(i); i++) {
-            if (process_at(i)->state != PROCESS_DEAD &&
-                process_at(i)->controls_terminal) {
-                return SYSCALL_EPERM;
-            }
+        /* Only the shell started directly by init can take ownership.
+         * Orphaned jobs stay unprivileged during a restart. */
+        struct process *parent = process_get_by_pid(current->parent_pid);
+        if (!parent || !parent->is_protected || console_get_foreground() ||
+            current->pgid != current->pid || pgid) {
+            return SYSCALL_EPERM;
         }
         current->controls_terminal = 1;
+    }
+    if (pgid && pgid != current->pgid && !child_group(current, pgid)) {
+        return SYSCALL_EPERM;
     }
     console_set_foreground(pgid ? pgid : current->pgid);
     return SYSCALL_SUCCESS;
@@ -1176,6 +1175,9 @@ static uint32_t syscall_handle(uint32_t syscall_num,
                 return SYSCALL_EFAULT;  // String too long or not null-terminated
             }
             if (console_active()) {
+                if (!process_may_write_console(process_get_current())) {
+                    return SYSCALL_EIO;
+                }
                 console_write(str, len);
             } else {
                 vga_puts(str);
@@ -1186,7 +1188,7 @@ static uint32_t syscall_handle(uint32_t syscall_num,
             if (!is_ring3(caller_cs)) {
                 return SYSCALL_EPERM;
             }
-            if (!may_read_console(process_get_current())) {
+            if (console_active() && !process_may_read_console(process_get_current())) {
                 return SYSCALL_EIO;
             }
             /*
@@ -1205,6 +1207,9 @@ static uint32_t syscall_handle(uint32_t syscall_num,
                 return SYSCALL_EPERM;
             }
             if (console_active()) {
+                if (!process_may_read_console(process_get_current())) {
+                    return SYSCALL_EIO;
+                }
                 console_clear();
             } else {
                 vga_clear();
@@ -1635,6 +1640,7 @@ static uint32_t syscall_handle(uint32_t syscall_num,
             return SYSCALL_SUCCESS;
         }
 
+        case SYS_FORK_JOB:
         case SYS_FORK: {
             if (!is_ring3(caller_cs)) {
                 return SYSCALL_EPERM;
@@ -1649,11 +1655,28 @@ static uint32_t syscall_handle(uint32_t syscall_num,
                 return SYSCALL_EINVAL;
             }
 
+            int job = syscall_num == SYS_FORK_JOB;
+            if (job) {
+                if (arg2 > 1 || (arg1 && arg2)) {
+                    return SYSCALL_EINVAL;
+                }
+                if ((arg2 && !current->controls_terminal) ||
+                    (arg1 && !child_group(current, arg1))) {
+                    return SYSCALL_EPERM;
+                }
+            }
             struct process *child = process_fork(current, control->frame);
             if (!child) {
                 return SYSCALL_ENOMEM;
             }
-
+            /* Assign the group and foreground before scheduling the child.
+             * This removes the need for a synchronization pipe. */
+            if (job) {
+                child->pgid = arg1 ? arg1 : child->pid;
+                if (arg2) {
+                    console_set_foreground(child->pgid);
+                }
+            }
             scheduler_add(child);
             return child->pid;
         }

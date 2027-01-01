@@ -29,6 +29,9 @@ int syscall3(uint32_t number, uint32_t a, uint32_t b, uint32_t c);
 
 __attribute__((noreturn)) void exit(int status);
 int fork(void);
+/* Create a job leader (group = 0) or another stage in a child-led job.
+ * Only the terminal owner may start a new foreground job. */
+int fork_job(int group, int foreground);
 int exec(const char *path, char *const argv[]);
 /* status may be NULL. Pass pid -1 to wait for any child. */
 int waitpid(int pid, uint32_t *status, uint32_t options);

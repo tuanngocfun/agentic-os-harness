@@ -182,6 +182,8 @@ void process_begin_pipe_wait(struct process *proc, enum block_reason reason,
 /* Console and timer wakeups, called from interrupt context. */
 void process_begin_console_wait(struct process *proc, uint32_t buffer,
                                 uint32_t count);
+int process_may_read_console(const struct process *proc);
+int process_may_write_console(const struct process *proc);
 void process_wake_console_reader(void);
 void process_begin_sleep(struct process *proc, uint32_t wake_tick);
 void process_wake_sleepers(uint32_t now);

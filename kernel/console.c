@@ -114,7 +114,7 @@ int console_readable(void) {
 }
 
 void console_input(char c) {
-    if (!active) {
+    if (!active || !foreground_pgid) {
         return;
     }
     if (c == '\r') {
@@ -257,6 +257,11 @@ int console_graphics_close(const struct process *proc) {
 void console_set_foreground(uint32_t pgid) {
     if (graphics_owner && graphics_owner->pgid != pgid) {
         (void)console_graphics_close(graphics_owner);
+    }
+    if (!pgid) {
+        /* No queued input, edit buffer or Ctrl-D crosses a shell restart. */
+        queue_head = queue_count = line_length = 0;
+        eof_pending = 0;
     }
     foreground_pgid = pgid;
 }
