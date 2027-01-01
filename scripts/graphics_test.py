@@ -4,6 +4,7 @@ import signal
 import socket
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 from userland_driver import (Failure, Machine, PROMPT, boot, end_by_signal,
@@ -79,12 +80,14 @@ def exercise(guest, sock, work):
 
     expect_equal("child drew in the foreground", guest.run("usertests graphics-handoff"),
                  "child owns display\n")
-    for _ in range(50):
-        if guest.run("cat gfx.done") == "released\n":
-            break
-        guest.run("sleep 20")
-    else:
-        raise Failure("child retained the display or failed to report its release")
+    # Check text mode before launching cat can change the foreground group.
+    screen(sock, work / "prompt.ppm", 720)
+    # The guest sleep command uses seconds. Let QEMU run between probes.
+    deadline = time.monotonic() + 5
+    while guest.run("cat gfx.done") != "released\n":
+        if time.monotonic() >= deadline:
+            raise Failure("child retained the display or failed to report its release")
+        time.sleep(0.02)
     expect("shell regained text mode during handover",
            text_rows(guest, sock, work / "handover.ppm") == before)
     guest.send(b"usertests graphics-frame\r")
