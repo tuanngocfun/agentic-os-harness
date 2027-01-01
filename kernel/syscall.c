@@ -988,6 +988,15 @@ static uint32_t syscall_setgroups(struct process *proc, uint32_t count,
     return SYSCALL_SUCCESS;
 }
 
+/* Keep the packet off the stack of unrelated calls, especially file I/O. */
+static uint32_t syscall_udp_send(uint32_t pid, uint32_t address) {
+    struct udp_datagram packet;
+    if (copy_from_user(&packet, address, sizeof(packet)) != UACCESS_SUCCESS) {
+        return SYSCALL_EFAULT;
+    }
+    return net_send(pid, &packet);
+}
+
 /* System calls the shell and its programs rely on. Ring 3 is checked already. */
 static uint32_t syscall_userland(uint32_t syscall_num, uint32_t arg1,
                                  uint32_t arg2, uint32_t arg3,
@@ -998,13 +1007,8 @@ static uint32_t syscall_userland(uint32_t syscall_num, uint32_t arg1,
             return net_node();
         case SYS_UDP_BIND:
             return net_bind(current->pid, arg1);
-        case SYS_UDP_SEND: {
-            struct udp_datagram packet;
-            if (copy_from_user(&packet, arg1, sizeof(packet)) != UACCESS_SUCCESS) {
-                return SYSCALL_EFAULT;
-            }
-            return net_send(current->pid, &packet);
-        }
+        case SYS_UDP_SEND:
+            return syscall_udp_send(current->pid, arg1);
         case SYS_UDP_RECV: {
             const struct udp_datagram *packet = net_peek(current->pid);
             if (!packet) {

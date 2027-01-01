@@ -244,10 +244,7 @@ static void receive_udp(const uint8_t *frame, unsigned length) {
     p->count++;
 }
 
-void net_poll(void) {
-    if (!online) {
-        return;
-    }
+static void receive_frames(void) {
     /* Fixed per-tick work even if traffic fills the device ring. */
     uint8_t frame[HEAD + UDP_MAX_DATA];
     for (int i = 0; i < 4; i++) {
@@ -263,6 +260,12 @@ void net_poll(void) {
         } else if (get16(frame + 12) == 0x0800) {
             receive_udp(frame, length);
         }
+    }
+}
+
+void net_poll(void) {
+    if (online) {
+        receive_frames();
     }
 }
 
