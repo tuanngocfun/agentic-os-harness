@@ -77,6 +77,16 @@ def exercise(guest, sock, work):
                  "".join(f"ok   {name}\n" for name in expected))
     expect("text restored after exit", text_rows(guest, sock, work / "exit.ppm") == before)
 
+    expect_equal("child drew in the foreground", guest.run("usertests graphics-handoff"),
+                 "child owns display\n")
+    for _ in range(50):
+        if guest.run("cat gfx.done") == "released\n":
+            break
+        guest.run("sleep 20")
+    else:
+        raise Failure("child retained the display or failed to report its release")
+    expect("shell regained text mode during handover",
+           text_rows(guest, sock, work / "handover.ppm") == before)
     guest.send(b"usertests graphics-frame\r")
     guest.read_until(b"screen open\r\n", 5)
     expect("new owner starts with a blank display",

@@ -1495,6 +1495,41 @@ static int test_graphics(void) {
     return 1;
 }
 
+/* Let the parent return to the shell while its child owns the screen.
+ * The child can report success only after losing the still-open display. */
+static int test_graphics_handoff(void) {
+    int fds[2];
+    uint8_t dot = 0x3f;
+    if (pipe(fds)) {
+        return 1;
+    }
+    int child = fork();
+    if (child < 0) {
+        return 1;
+    }
+    if (child) {
+        (void)close(fds[1]);
+        if (read(fds[0], &dot, 1) != 1) {
+            return 1;
+        }
+        printf("child owns display\n");
+        return 0;
+    }
+    (void)close(fds[0]);
+    if (gfx_open() || gfx_blit(0, 0, 1, 1, &dot) || write(fds[1], &dot, 1) != 1) {
+        return 1;
+    }
+    for (int i = 0; i < 200; i++) {
+        (void)sleep_ms(10);
+        if (is_error(gfx_blit(0, 0, 1, 1, &dot), SYSCALL_EPERM) &&
+            is_error(gfx_close(), SYSCALL_EPERM) && is_error(gfx_open(), SYSCALL_EPERM)) {
+            int fd = open("/gfx.done", O_WRONLY | O_CREAT | O_TRUNC);
+            return fd < 0 || write(fd, "released\n", 9) != 9;
+        }
+    }
+    return 1;
+}
+
 static int test_graphics_frame(void) {
     char key;
     uint8_t *frame = alloc(GFX_WIDTH * GFX_HEIGHT);
@@ -1516,6 +1551,9 @@ static int test_graphics_frame(void) {
 }
 
 int main(int argc, char **argv) {
+    if (argc == 2 && strcmp(argv[1], "graphics-handoff") == 0) {
+        return test_graphics_handoff();
+    }
     if (argc == 2 && strcmp(argv[1], "graphics-frame") == 0) {
         return test_graphics_frame();
     }
