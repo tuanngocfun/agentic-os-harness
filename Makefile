@@ -80,10 +80,10 @@ PARTITION_OBJ = $(BUILD_DIR)/partition.o
 CONSOLE_OBJ = $(BUILD_DIR)/console.o
 POWER_OBJ = $(BUILD_DIR)/power.o
 USERLAND_OBJ = $(BUILD_DIR)/userland.o
-KERNEL_OBJECTS = $(KERNEL_ENTRY_OBJ) $(ISR_OBJ) $(KERNEL_OBJ) $(VGA_OBJ) $(SERIAL_OBJ) $(STRING_OBJ) $(IDT_OBJ) $(KEYBOARD_OBJ) $(TIMER_OBJ) $(E820_OBJ) $(MEMORY_OBJ) $(FRAME_OBJ) $(ALLOCATOR_OBJ) $(RAMDISK_OBJ) $(SIMPLEFS_OBJ) $(VFS_OBJ) $(ELF_OBJ) $(GDT_OBJ) $(PAGING_OBJ) $(VM_OBJ) $(UACCESS_OBJ) $(TSS_OBJ) $(SYSCALL_OBJ) $(PROCESS_OBJ) $(SCHEDULER_OBJ) $(USERMODE_OBJ) $(PIPE_OBJ) $(ATA_OBJ) $(PARTITION_OBJ) $(CONSOLE_OBJ) $(POWER_OBJ) $(USERLAND_OBJ) $(SHELL_OBJ)
+KERNEL_OBJECTS = $(KERNEL_ENTRY_OBJ) $(ISR_OBJ) $(KERNEL_OBJ) $(VGA_OBJ) $(SERIAL_OBJ) $(STRING_OBJ) $(IDT_OBJ) $(KEYBOARD_OBJ) $(TIMER_OBJ) $(E820_OBJ) $(MEMORY_OBJ) $(FRAME_OBJ) $(ALLOCATOR_OBJ) $(RAMDISK_OBJ) $(SIMPLEFS_OBJ) $(VFS_OBJ) $(ELF_OBJ) $(GDT_OBJ) $(PAGING_OBJ) $(VM_OBJ) $(UACCESS_OBJ) $(TSS_OBJ) $(SYSCALL_OBJ) $(PROCESS_OBJ) $(SCHEDULER_OBJ) $(USERMODE_OBJ) $(PIPE_OBJ) $(ATA_OBJ) $(PARTITION_OBJ) $(CONSOLE_OBJ) $(POWER_OBJ) $(USERLAND_OBJ) $(BUILD_DIR)/ne2000.o $(BUILD_DIR)/net.o $(SHELL_OBJ)
 
 # Every program is user/<name>.c linked with the small runtime in user/lib.
-USER_PROGRAMS = init sh ls cat echo wc rm cp hexdump ps kill sleep free uptime crash usertests leaks id chmod runas
+USER_PROGRAMS = init sh ls cat echo wc rm cp hexdump ps kill sleep free uptime crash usertests leaks id chmod runas udp
 USER_BUILD = $(BUILD_DIR)/user
 USER_ELFS = $(addprefix $(USER_BUILD)/,$(USER_PROGRAMS))
 USER_LIB_OBJS = $(USER_BUILD)/crt0.o $(USER_BUILD)/ulib.o $(USER_BUILD)/heap.o
@@ -293,6 +293,10 @@ $(USER_ELFS): $(USER_BUILD)/%: $(USER_BUILD)/%.o $(USER_LIB_OBJS) $(USER_DIR)/li
 $(FS_IMG): tools/simplefs.py $(USER_ELFS) $(ROOT_FILES)
 	python3 tools/simplefs.py create --sectors $(FS_PARTITION_SECTORS) $@ $(USER_ELFS) $(ROOT_FILES)
 
+$(BUILD_DIR)/ne2000.o $(BUILD_DIR)/net.o: $(BUILD_DIR)/%.o: $(KERNEL_DIR)/%.c $(KERNEL_DEFINES_STAMP)
+	@mkdir -p $(BUILD_DIR)
+	$(CC) $(CFLAGS) $< -o $@
+
 $(SHELL_OBJ): $(KERNEL_DIR)/shell.c $(KERNEL_DEFINES_STAMP)
 	@mkdir -p $(BUILD_DIR)
 	$(CC) $(CFLAGS) $< -o $@
@@ -332,9 +336,21 @@ run-serial: guest-disk
 
 test: test-boot test-shell
 
-test-deep: test-foundations test-link test-ata-read test-user-heap test-marker-surface test-syscall test-exception test-exception-div0 test-exception-gpf test-exception-pagefault test-scheduler test-paging test-memory test-usermode test-timer test-timer-preemption test-allocator test-address-space test-syscall-negative test-syscall-file test-elf-loader test-process-syscall test-process-lifecycle test-exec-args test-process-fd test-e820-frame test-ramdisk test-vfs test-scheduler-safety test-vm test-ipc test-shell-io test-userland test-simplefs test-guest-disk
+test-deep: test-foundations test-link test-ata-read test-user-heap test-network test-marker-surface test-syscall test-exception test-exception-div0 test-exception-gpf test-exception-pagefault test-scheduler test-paging test-memory test-usermode test-timer test-timer-preemption test-allocator test-address-space test-syscall-negative test-syscall-file test-elf-loader test-process-syscall test-process-lifecycle test-exec-args test-process-fd test-e820-frame test-ramdisk test-vfs test-scheduler-safety test-vm test-ipc test-shell-io test-userland test-simplefs test-guest-disk
 
 HOST_CC ?= gcc
+
+.PHONY: run-pair test-network
+run-pair: all
+	@python3 -B scripts/guest_pair.py "$(QEMU)"
+
+test-network: all
+	@$(HOST_CC) -std=gnu11 -ffreestanding -fno-builtin -Wall -Wextra -Werror -g -no-pie \
+		-fsanitize=address,undefined -fno-sanitize-recover=all -iquote include \
+		scripts/net_host.c -o $(BUILD_DIR)/net_host
+	@$(BUILD_DIR)/net_host
+	@QEMU="$(QEMU)" bash scripts/network_test.sh
+
 .PHONY: inventory test-foundations test-ata-read
 test-ata-read: guard-paths
 	@mkdir -p $(BUILD_DIR)

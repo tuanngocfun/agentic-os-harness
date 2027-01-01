@@ -66,7 +66,12 @@ struct process *process_spawn_kernel(const char *path);
 #define SYS_AIO_READ_START  48
 #define SYS_AIO_READ_RESULT 49
 #define SYS_AIO_READ_CANCEL 50
-#define SYS_MAX     50
+#define SYS_UDP_NODE  56
+#define SYS_UDP_BIND  57
+#define SYS_UDP_SEND  58
+#define SYS_UDP_RECV  59
+#define SYS_UDP_CLOSE 60
+#define SYS_MAX     60
 
 #define AIO_READ_MAX 512u
 
@@ -184,6 +189,8 @@ struct sys_sysinfo {
 #define SYSCALL_ESRCH       ((uint32_t)-16) // No such process
 #define SYSCALL_EINTR       ((uint32_t)-17) // Interrupted by signal
 #define SYSCALL_EBUSY       ((uint32_t)-18) // Resource in use
+
+#define SYSCALL_ENODEV      ((uint32_t)-19) // Device unavailable
 
 // User-space address range (0x40000000 - 0xBFFFFFFF)
 #define USER_SPACE_START    0x40000000

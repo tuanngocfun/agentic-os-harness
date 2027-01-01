@@ -3,6 +3,7 @@
 #include "scheduler.h"
 #include "process.h"
 #include "console.h"
+#include "net.h"
 #include <stdint.h>
 
 #define PIT_CHANNEL0 0x40
@@ -24,6 +25,7 @@ uint32_t timer_interrupt(uint32_t interrupted_esp) {
     timer_ticks++;
     ata_poll_read();
     console_poll_serial();
+    net_poll();
     process_wake_sleepers(timer_ticks);
     uint32_t next_esp = scheduler_preempt(interrupted_esp);
     return process_deliver_signals(next_esp);

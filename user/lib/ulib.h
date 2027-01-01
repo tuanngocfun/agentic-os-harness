@@ -10,6 +10,7 @@
  */
 
 #include "syscall.h"
+#include "udp.h"
 #include <stddef.h>
 #include <stdint.h>
 
@@ -55,6 +56,14 @@ int setpgid(int pid, int pgid);
 int tcsetpgrp(int pgid);
 int sleep_ms(uint32_t milliseconds);
 int yield(void);
+
+/* One UDP port per process. Bind 0 for an ephemeral port. Send returns
+ * EAGAIN during ARP resolution, receive returns EAGAIN on an empty queue. */
+int udp_node(void);
+int udp_bind(uint32_t port);
+int udp_send(const struct udp_datagram *packet);
+int udp_recv(struct udp_datagram *packet);
+void udp_close(void);
 
 int open(const char *path, uint32_t flags);
 int close(int fd);

@@ -457,6 +457,118 @@ static int test_aio_error(void) {
     return failures;
 }
 
+static int test_udp_lifetime(void) {
+    struct udp_datagram packet = { .node = 2, .port = 6100, .size = 1 };
+
+    int local = udp_node();
+    if (local == 2) {
+        packet.node = 1;
+    }
+    if (local < 1 || !is_error(udp_bind(65536), SYSCALL_EINVAL) ||
+        !is_error(udp_bind(53), SYSCALL_EINVAL) ||
+        !is_error(udp_send(&packet), SYSCALL_EBADF) ||
+        !is_error(udp_recv(&packet), SYSCALL_EBADF) ||
+        udp_bind(6100) != 6100 || !is_error(udp_bind(6200), SYSCALL_EBUSY) ||
+        !is_error(udp_send(NULL), SYSCALL_EFAULT) ||
+        !is_error(udp_recv(&packet), SYSCALL_EAGAIN)) {
+        return 1;
+    }
+    packet.size = UDP_MAX_DATA + 1;
+    if (!is_error(udp_send(&packet), SYSCALL_EINVAL)) {
+        return 1;
+    }
+    packet.size = 1;
+    packet.port += 65536;
+    if (!is_error(udp_send(&packet), SYSCALL_EINVAL)) {
+        return 1;
+    }
+    packet.port = 6100;
+    int child = fork();
+    if (!child) {
+        char *args[] = {"usertests", "udp-exec", NULL};
+        if (!is_error(udp_send(&packet), SYSCALL_EBADF) ||
+            !is_error(udp_bind(6100), SYSCALL_EBUSY) || udp_bind(6200) != 6200) {
+            exit(1);
+        }
+        (void)exec("/usertests", args);
+        exit(2);
+    }
+    uint32_t status;
+    if (child < 0 || waitpid(child, &status, 0) != child || status ||
+        !is_error(udp_bind(6200), SYSCALL_EBUSY)) {
+        return 1;
+    }
+    udp_close();
+    if (udp_bind(6100) != 6100) {
+        return 1;
+    }
+    udp_close();
+    /* The exec child exited while holding this port. */
+    if (udp_bind(6200) != 6200) {
+        return 1;
+    }
+    printf("UDP lifetime verified\n");
+    return 0;
+}
+
+static int datagram_io(struct udp_datagram *packet, int send) {
+    for (int i = 0; i < 500; i++) {
+        int result = send ? udp_send(packet) : udp_recv(packet);
+        if (!is_error(result, SYSCALL_EAGAIN)) {
+            return result;
+        }
+        (void)sleep_ms(10);
+    }
+    return -1;
+}
+
+/* Exercise odd, even and maximum lengths across several NIC ring wraps. */
+static int test_udp_series(int server) {
+    static const unsigned sizes[] = {0, 1, 17, 221, 509, 510, 511, 512};
+    struct udp_datagram packet;
+    unsigned port = server ? 6100 : 6200;
+    if (udp_node() != (server ? 2 : 1) || udp_bind(port) != (int)port) {
+        return 1;
+    }
+    if (server) {
+        printf("UDP ready\n");
+    }
+    for (unsigned i = 0; i < 48; i++) {
+        unsigned size = sizes[i % 8];
+        if (!server) {
+            packet.node = 2;
+            packet.port = 6100;
+            packet.size = size;
+            for (unsigned j = 0; j < size; j++) {
+                packet.data[j] = (uint8_t)(i * 37 + j);
+            }
+            if (datagram_io(&packet, 1) != (int)size) {
+                return 1;
+            }
+        }
+        /* Retrying after a failed copyout must return this same packet. */
+        if (!i && !is_error(datagram_io(NULL, 0), SYSCALL_EFAULT)) {
+            return 1;
+        }
+        memset(&packet, 0xff, sizeof(packet));
+        if (datagram_io(&packet, 0) != (int)size || packet.size != size ||
+            packet.node != (server ? 1u : 2u) ||
+            packet.port != (server ? 6200u : 6100u)) {
+            return 1;
+        }
+        for (unsigned j = 0; j < size; j++) {
+            if (packet.data[j] != (uint8_t)(i * 37 + j)) {
+                return 1;
+            }
+        }
+        if (server && datagram_io(&packet, 1) != (int)size) {
+            return 1;
+        }
+    }
+    printf("48 datagrams verified\n");
+    return 0;
+}
+
 static void test_async_read(void) {
     char data[521];
     char out[16];
@@ -1188,6 +1300,18 @@ int main(int argc, char **argv) {
     }
     if (argc == 2 && strcmp(argv[1], "aio-error") == 0) {
         return test_aio_error();
+    }
+    if (argc == 2 && strcmp(argv[1], "udp-life") == 0) {
+        return test_udp_lifetime();
+    }
+    if (argc == 2 && strcmp(argv[1], "udp-exec") == 0) {
+        return !is_error(udp_bind(6100), SYSCALL_EBUSY) || udp_bind(6200) != 6200;
+    }
+    if (argc == 2 && strcmp(argv[1], "udp-server") == 0) {
+        return test_udp_series(1);
+    }
+    if (argc == 2 && strcmp(argv[1], "udp-client") == 0) {
+        return test_udp_series(0);
     }
     if (argc == 2 && strcmp(argv[1], "overwrite-error") == 0) {
         return test_overwrite_error();

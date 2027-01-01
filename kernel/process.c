@@ -8,6 +8,7 @@
 #include "pipe.h"
 #include "uaccess.h"
 #include "console.h"
+#include "net.h"
 #include "serial.h"
 #include "syscall.h"
 #include <stdint.h>
@@ -160,6 +161,7 @@ void process_fd_close_on_exec(struct process *proc) {
     if (!proc) {
         return;
     }
+    net_close(proc->pid);
     process_discard_read(proc);
     for (int fd = 0; fd < PROCESS_MAX_FDS; fd++) {
         if (proc->fds[fd].kind != PROCESS_FD_NONE &&
@@ -173,6 +175,7 @@ void process_fd_close_all(struct process *proc) {
     if (!proc) {
         return;
     }
+    net_close(proc->pid);
     process_discard_read(proc);
     for (int fd = 0; fd < PROCESS_MAX_FDS; fd++) {
         if (proc->fds[fd].kind != PROCESS_FD_NONE) {

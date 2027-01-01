@@ -25,11 +25,11 @@ class Failure(Exception):
 
 
 class Machine:
-    def __init__(self, command, kernel_log, monitor_path):
+    def __init__(self, command, kernel_log, monitor_path, *, pass_fds=()):
         self.kernel_log = kernel_log
         self.process = subprocess.Popen(
             command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0,
-            start_new_session=True)
+            start_new_session=True, pass_fds=pass_fds)
         self.monitor_path = monitor_path
         self.monitor = None
         self.unread = b""
@@ -153,6 +153,7 @@ def scenario_main(machine):
     expect("ls shows programs", " sh\n" in listing and " init\n" in listing,
            listing)
     expect_equal("echo", machine.run("echo hello world"), "hello world\n")
+    expect_equal("UDP without a NIC", machine.run("udp"), "udp: device unavailable\n")
     expect("unknown command is reported",
            "no-such-program" in machine.run("no-such-program"))
 

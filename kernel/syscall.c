@@ -15,6 +15,7 @@
 #include "pipe.h"
 #include "uaccess.h"
 #include "console.h"
+#include "net.h"
 #include "power.h"
 #include "userland.h"
 #include "ata.h"
@@ -935,6 +936,33 @@ static uint32_t syscall_userland(uint32_t syscall_num, uint32_t arg1,
                                  struct process *current,
                                  struct syscall_dispatch_control *control) {
     switch (syscall_num) {
+        case SYS_UDP_NODE:
+            return net_node();
+        case SYS_UDP_BIND:
+            return net_bind(current->pid, arg1);
+        case SYS_UDP_SEND: {
+            struct udp_datagram packet;
+            if (copy_from_user(&packet, arg1, sizeof(packet)) != UACCESS_SUCCESS) {
+                return SYSCALL_EFAULT;
+            }
+            return net_send(current->pid, &packet);
+        }
+        case SYS_UDP_RECV: {
+            const struct udp_datagram *packet = net_peek(current->pid);
+            if (!packet) {
+                return net_bound(current->pid) ? SYSCALL_EAGAIN : SYSCALL_EBADF;
+            }
+            uint32_t size = packet->size;
+            if (copy_to_user(arg1, packet, offsetof(struct udp_datagram, data) + size)
+                    != UACCESS_SUCCESS) {
+                return SYSCALL_EFAULT;
+            }
+            net_pop(current->pid);
+            return size;
+        }
+        case SYS_UDP_CLOSE:
+            net_close(current->pid);
+            return 0;
         case SYS_SIGPROCMASK:
             return syscall_sigprocmask(current, arg1, arg2, arg3);
         case SYS_SIGNAL:
@@ -1773,6 +1801,11 @@ static uint32_t syscall_handle(uint32_t syscall_num,
             return current->pending_signals;
         }
 
+        case SYS_UDP_NODE:
+        case SYS_UDP_BIND:
+        case SYS_UDP_SEND:
+        case SYS_UDP_RECV:
+        case SYS_UDP_CLOSE:
         case SYS_SIGPROCMASK:
         case SYS_SIGNAL:
         case SYS_SIGRETURN:

@@ -17,6 +17,26 @@ void exit(int status) {
     }
 }
 
+int udp_node(void) {
+    return syscall3(SYS_UDP_NODE, 0, 0, 0);
+}
+
+int udp_bind(uint32_t port) {
+    return syscall3(SYS_UDP_BIND, port, 0, 0);
+}
+
+int udp_send(const struct udp_datagram *packet) {
+    return syscall3(SYS_UDP_SEND, (uint32_t)packet, 0, 0);
+}
+
+int udp_recv(struct udp_datagram *packet) {
+    return syscall3(SYS_UDP_RECV, (uint32_t)packet, 0, 0);
+}
+
+void udp_close(void) {
+    (void)syscall3(SYS_UDP_CLOSE, 0, 0, 0);
+}
+
 int fork(void) {
     return syscall3(SYS_FORK, 0, 0, 0);
 }
@@ -517,6 +537,7 @@ const char *error_text(int error) {
         case SYSCALL_EPIPE:  return "broken pipe";
         case SYSCALL_EINTR:  return "interrupted by signal";
         case SYSCALL_ESRCH:  return "no such process";
+        case SYSCALL_ENODEV: return "device unavailable";
         case SYSCALL_EBUSY:  return "file is in use";
         default:             return "unknown error";
     }
