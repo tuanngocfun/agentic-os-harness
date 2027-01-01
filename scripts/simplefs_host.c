@@ -809,6 +809,102 @@ static void check_power_cuts(void) {
     printf("[PASS] %u power-cut snapshots preserve whole file versions and safe reuse\n", cases);
 }
 
+/* The old file occupies the third-to-last sector. Replacing it with two
+ * sectors exercises both the final bitmap bit and the last directory slot. */
+static const uint8_t v2_replacement[2 * SECTOR_SIZE] = {
+    [0] = 0xA2, [SECTOR_SIZE] = 0x8B, [2 * SECTOR_SIZE - 1] = 0xCD
+};
+
+static void check_v2_remount(int committed, uint32_t fault) {
+    const char *name = "v2 recovery";
+    char slot[SIMPLEFS_NAME_MAX];
+    struct simplefs_file_info info;
+    uint8_t actual[2 * SECTOR_SIZE];
+    uint32_t total, available;
+    uint32_t size = committed ? sizeof(actual) : SECTOR_SIZE;
+
+    require(simplefs_mount(&device) == VFS_SUCCESS &&
+            simplefs_entry_at(SIMPLEFS_MAX_FILES - 1, slot, &info) == VFS_SUCCESS &&
+            !strcmp(slot, "last") && file_mode_is("/last", 42, 63, 0640) &&
+            info.start_sector == SIMPLEFS_MAX_SECTORS - (committed ? 2 : 3) &&
+            info.size == size && info.allocated_sectors == size / SECTOR_SIZE,
+            name, fault, "wrong slot, permissions or extent");
+    simplefs_usage(&total, &available);
+    require(total == SIMPLEFS_MAX_SECTORS && available == (committed ? 1u : 2u),
+            name, fault, "incorrect free space");
+    /* Consume every free sector and check the recovered allocation map. */
+    size_t bytes = available * SECTOR_SIZE;
+    require(simplefs_write("/f1", 0, old_data + 1, bytes) == (int)bytes &&
+            simplefs_mount(&device) == VFS_SUCCESS &&
+            simplefs_read("/last", 0, actual, sizeof(actual)) == (int)size &&
+            !memcmp(actual, committed ? v2_replacement : old_data, size),
+            name, fault, "live file overwritten on reuse");
+    simplefs_usage(&total, &available);
+    require(available == 0, name, fault, "space left after filling disk");
+}
+
+static void check_v2_recovery(void) {
+    const char *name = "v2 recovery";
+    uint32_t end = SIMPLEFS_MAX_SECTORS;
+    uint32_t fill = (end - SIMPLEFS_DIR_START - SIMPLEFS_DIR_SECTORS - 3) * SECTOR_SIZE;
+
+    device.sector_count = end;
+    memset(disk, 0xAC, end * SECTOR_SIZE);
+    require(simplefs_format(&device) == VFS_SUCCESS, name, 0, "format");
+    for (unsigned i = 0; i < SIMPLEFS_MAX_FILES - 1; i++) {
+        char path[16];
+        snprintf(path, sizeof(path), "/f%u", i);
+        require(simplefs_open(path, VFS_O_CREAT, NULL) == VFS_SUCCESS, name, i, "create");
+    }
+    require(simplefs_write("/f0", fill - 1, "X", 1) == 1 &&
+            simplefs_open_as("/last", VFS_O_CREAT, identity(42, 63), NULL) == VFS_SUCCESS &&
+            simplefs_chmod("/last", 0640, 42) == VFS_SUCCESS &&
+            simplefs_write("/last", 0, old_data, SECTOR_SIZE) == SECTOR_SIZE,
+            name, 0, "populate");
+    memcpy(pristine, disk, end * SECTOR_SIZE);
+
+    /* Fail each of two data writes, the metadata write, then each barrier. */
+    for (uint32_t i = 0; i < 5; i++) {
+        require(cold_mount(), name, i, "restore fixture");
+        writes = flushes = 0;
+        fail_at = i < 3 ? i : NO_FAULT;
+        fail_flush = i < 3 ? NO_FAULT : i - 3;
+        require(simplefs_write("/last", 0, v2_replacement, sizeof(v2_replacement)) ==
+                    VFS_EIO,
+                name, i, "lost fault");
+        fail_at = fail_flush = NO_FAULT;
+        /* A warm remount keeps a directory write whose flush failed. */
+        check_v2_remount(i == 4, i);
+    }
+
+    require(cold_mount(), name, 0, "restore fixture");
+    event_count = 0;
+    recording = 1;
+    require(simplefs_write("/last", 0, v2_replacement, sizeof(v2_replacement)) ==
+                (int)sizeof(v2_replacement),
+            name, 0, "replace");
+    recording = 0;
+    require(event_count == 5 && events[0].lba == end - 2 && events[1].lba == end - 1 &&
+            events[2].lba == NO_FAULT &&
+            events[3].lba == SIMPLEFS_DIR_START + SIMPLEFS_DIR_SECTORS - 1 &&
+            events[4].lba == NO_FAULT, name, 0, "publication order");
+    /* All four data subsets before the first flush. Once both data sectors
+     * are durable, the directory sector selects the old or the new version. */
+    for (uint32_t mask = 0; mask < 5; mask++) {
+        memcpy(disk, pristine, end * SECTOR_SIZE);
+        for (uint32_t i = 0; i < 2; i++) {
+            if (mask == 4 || (mask & (1u << i))) {
+                apply_event(disk, i);
+            }
+        }
+        if (mask == 4) {
+            apply_event(disk, 3);
+        }
+        check_v2_remount(mask == 4, mask);
+    }
+    puts("[PASS] v2 slot 128 and final sector recover across 5 I/O faults and 5 power-cut images");
+}
+
 static int run_faults(const char *image) {
     static const struct operation operations[] = {
         {"truncate", op_truncate},
@@ -849,6 +945,7 @@ static int run_faults(const char *image) {
     check_durable_returns();
     check_uncertain_append();
     check_power_cuts();
+    check_v2_recovery();
     check_directory_error(image, DIR_STORED);
     check_directory_error(image, DIR_UNREADABLE);
     puts("[PASS] uncertain directory writes block further use until remount");
